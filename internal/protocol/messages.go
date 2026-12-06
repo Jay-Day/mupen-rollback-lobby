@@ -592,6 +592,9 @@ type HelloOKResponse struct {
 	PingCheck bool `json:"pingCheck,omitempty"`
 	// ChallengeLog tells the client CHALLENGE_MISSED is sent here.
 	ChallengeLog bool `json:"challengeLog,omitempty"`
+	// ViewerList tells the client ROOM_LIST and BROADCAST_VIEWER_COUNT name a
+	// live replay's viewers (viewerIds) here: absent there means nobody.
+	ViewerList bool `json:"viewerList,omitempty"`
 }
 
 type LocalPlayerAddedPayload struct {
@@ -709,6 +712,10 @@ type RoomSummary struct {
 	Broadcasting bool     `json:"broadcasting,omitempty"` // a player is streaming this match for spectators
 	MatchID      uint64   `json:"matchId,omitempty"`      // current match id (set while in-game), for SPECTATE_START
 	ViewerCount  int      `json:"viewerCount,omitempty"`  // live replay audience; omitted at zero
+	// ViewerIDs are the lobby users ViewerCount counts, by presence id in
+	// ascending order, so a match's players and viewers can see who's
+	// watching. Omitted at zero; HELLO_OK viewerList says it's sent at all.
+	ViewerIDs []uint64 `json:"viewerIds,omitempty"`
 	// LateJoin marks an in-game room with a free seat that a late-join capable
 	// client may enter; the host can then add them to the running match.
 	LateJoin bool `json:"lateJoin,omitempty"`
@@ -1114,6 +1121,8 @@ type SpectateFailPayload struct {
 type BroadcastViewerCountPayload struct {
 	MatchID     uint64 `json:"matchId"`
 	ViewerCount int    `json:"viewerCount"`
+	// ViewerIDs: who ViewerCount counts, as in RoomSummary. Omitted at zero.
+	ViewerIDs []uint64 `json:"viewerIds,omitempty"`
 }
 
 // BroadcastKeyframeRequestPayload asks the broadcaster of MatchID for a fresh
