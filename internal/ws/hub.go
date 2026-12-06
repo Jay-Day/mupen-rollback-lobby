@@ -436,6 +436,7 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		PMSettings:        true,
 		PingCheck:         true,
 		ChallengeLog:      true,
+		ViewerList:        true,
 	}
 	c.sendEnvelope(protocol.TypeHelloOK, env.ID, resp)
 

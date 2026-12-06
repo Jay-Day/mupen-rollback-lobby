@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,10 +37,11 @@ type broadcast struct {
 	closed     bool
 	liveFrame  int   // broadcaster's latest stamped live krec frame
 	written    int64 // spool bytes written, enforced against maxSpoolBytes
-	// The audience size last sent to the lobby (-1: none yet), so a change
-	// that leaves it the same (a viewer re-subscribing) isn't sent to
-	// everyone again. Written under roomListMu and mu.
-	published int
+	// The audience size last sent to the lobby (-1: none yet), and who it
+	// was, so a change that leaves both the same (a viewer re-subscribing)
+	// isn't sent to everyone again. Written under roomListMu and mu.
+	published    int
+	publishedIDs []uint64
 
 	// Latest complete savestate keyframe (compressed bytes) + the first krec input
 	// record to consume after restore, so a late spectator fast-forwards only the tail.
@@ -163,17 +165,37 @@ func newBroadcastManager(hub *Hub) *broadcastManager {
 
 // roomBroadcast reports the current broadcast and audience size for room lists.
 func (m *broadcastManager) roomBroadcast(roomID uint64) (matchID uint64, ok bool, viewerCount int) {
+	matchID, ok, viewerIDs := m.roomBroadcastViewers(roomID)
+	return matchID, ok, len(viewerIDs)
+}
+
+// roomBroadcastViewers is roomBroadcast with who the audience is.
+func (m *broadcastManager) roomBroadcastViewers(roomID uint64) (matchID uint64, ok bool, viewerIDs []uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, b := range m.byMatch {
 		if b.roomID == roomID {
 			b.mu.Lock()
-			count := len(b.spectators)
+			ids := b.viewerIDsLocked()
 			b.mu.Unlock()
-			return b.matchID, true, count
+			return b.matchID, true, ids
 		}
 	}
-	return 0, false, 0
+	return 0, false, nil
+}
+
+// viewerIDsLocked lists the spectators' user ids in ascending order, nil for
+// none. Call with b.mu held.
+func (b *broadcast) viewerIDsLocked() []uint64 {
+	if len(b.spectators) == 0 {
+		return nil
+	}
+	ids := make([]uint64, 0, len(b.spectators))
+	for id := range b.spectators {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // begin registers a new broadcast and opens its spool file. Returns false if
@@ -535,12 +557,15 @@ func (m *broadcastManager) notifyViewerCount(matchID uint64) {
 		return
 	}
 	b.mu.Lock()
+	ids := b.viewerIDsLocked()
 	payload := protocol.BroadcastViewerCountPayload{
 		MatchID:     b.matchID,
-		ViewerCount: len(b.spectators),
+		ViewerCount: len(ids),
+		ViewerIDs:   ids,
 	}
-	unchanged := b.published == payload.ViewerCount
+	unchanged := b.published == payload.ViewerCount && slices.Equal(b.publishedIDs, ids)
 	b.published = payload.ViewerCount
+	b.publishedIDs = ids
 	b.mu.Unlock()
 	if unchanged {
 		return // everyone already has this count
