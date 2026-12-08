@@ -407,17 +407,65 @@ func TestInviteJoinsTheSendersRoomPastItsPassword(t *testing.T) {
 	}
 }
 
-func TestInviteRefusedWhenTheyWereKicked(t *testing.T) {
+func TestKickedPlayersCanReturnOnAHostInvite(t *testing.T) {
 	f := newLateJoinFixture(t, 4)
-	mira := f.socialUser("mira")
+	f.socialUser("mira")
 	kart := f.socialUser("kart")
+	sam := f.addLocal("kart", "sam")
+	f.socialUser("other")
 	room := f.createRoom("mira", 4)
+	f.send("other", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
 	f.send("kart", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
 	f.send("mira", protocol.TypeRoomKick, protocol.RoomKickRequest{UserID: kart.ID})
-	if kart.CurrentRoom != nil || mira.CurrentRoom != room {
-		t.Fatal("kick didn't land")
+	f.refusedWith("other", "sam", protocol.ChallengeUnavailable)
+
+	in := f.challenge("mira", "sam")
+	assertDirectJoinBlocked := func() {
+		t.Helper()
+		f.drain("kart")
+		f.send("kart", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+		if got := reasonOf(t, f.drain("kart"), protocol.TypeRoomJoinFail); got != protocol.ReasonKickedFromRoom {
+			t.Fatalf("direct join: %q", got)
+		}
 	}
-	f.refusedWith("mira", "kart", protocol.ChallengeUnavailable)
+	assertDirectJoinBlocked()
+	f.respond("kart", in.ChallengeID, true)
+	if kart.CurrentRoom != room || sam.CurrentRoom != room {
+		t.Fatal("accepting the host's invitation did not seat both local players")
+	}
+	f.send("kart", protocol.TypeRoomLeave, nil)
+	assertDirectJoinBlocked()
+}
+
+func TestKickCancelsOnlyInvitesToThatRoomForThatPC(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.socialUser("mira")
+	kart := f.socialUser("kart")
+	f.addLocal("kart", "sam")
+	f.socialUser("other")
+	f.socialUser("guest")
+	f.socialUser("buddy")
+	room := f.createRoom("mira", 4)
+	f.createRoom("other", 4)
+	f.send("guest", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	in := f.challenge("mira", "sam")
+	otherRoom := f.challenge("other", "kart")
+	otherPlayer := f.challenge("guest", "buddy")
+	f.send("kart", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	f.send("mira", protocol.TypeRoomKick, protocol.RoomKickRequest{UserID: kart.ID})
+	for _, name := range []string{"mira", "kart"} {
+		result := payloadOf[protocol.ChallengeResultPayload](t, f.drain(name), protocol.TypeChallengeResult)
+		if result.ChallengeID != in.ChallengeID || result.Result != protocol.ChallengeCancelled {
+			t.Fatalf("%s: expected immediate cancellation, got %+v", name, result)
+		}
+	}
+	if !f.h.challenges.isPending(otherRoom.ChallengeID) || !f.h.challenges.isPending(otherPlayer.ChallengeID) {
+		t.Fatal("kick cancelled an unrelated invite")
+	}
+	f.respond("kart", in.ChallengeID, true)
+	if kart.CurrentRoom != nil {
+		t.Fatal("accepting the cancelled invite let the player back in")
+	}
 }
 
 func TestChallengeGamesComparesOnlyTheAskersList(t *testing.T) {

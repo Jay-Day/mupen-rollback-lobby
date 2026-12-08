@@ -218,7 +218,7 @@ func (c *Client) allowChallenge(now time.Time) bool {
 }
 
 // inviteRefusal reports whether target's PC can't be invited to room right now.
-func inviteRefusal(target *state.User, room *state.Room) bool {
+func inviteRefusal(sender, target *state.User, room *state.Room) bool {
 	if target.CurrentRoom == room {
 		return true
 	}
@@ -228,7 +228,7 @@ func inviteRefusal(target *state.User, room *state.Room) bool {
 		return true
 	}
 	for _, u := range group {
-		if room.WasKicked(u.ID, u.Username) {
+		if sender != room.Host && room.WasKicked(u.ID, u.Username) {
 			return true
 		}
 	}
@@ -285,7 +285,14 @@ func (h *Hub) handleChallengeSend(c *Client, env protocol.Envelope) {
 	ch := &challenge{from: c, to: target, note: note, liveReplay: req.LiveReplay}
 	incoming := protocol.ChallengeIncomingPayload{}
 	if room := c.user.CurrentRoom; room != nil {
-		if inviteRefusal(target, room) {
+		recipient := h.getClient(target.Primary().ID)
+		if recipient == nil {
+			refuse(protocol.ChallengeUnavailable)
+			return
+		}
+		recipient.roomInviteMu.Lock()
+		defer recipient.roomInviteMu.Unlock()
+		if inviteRefusal(c.user, target, room) {
 			refuse(protocol.ChallengeUnavailable)
 			return
 		}
@@ -445,6 +452,9 @@ func (h *Hub) handleChallengeRespond(c *Client, env protocol.Envelope) {
 	if err := json.Unmarshal(env.Data, &req); err != nil {
 		return
 	}
+	// Keep taking the invite and seating its recipient together with respect to a kick.
+	c.roomInviteMu.Lock()
+	defer c.roomInviteMu.Unlock()
 	ch := h.challenges.take(req.ChallengeID, func(ch *challenge) bool { return ch.to.Primary() == c.user })
 	if ch == nil {
 		return // it ended first; the CHALLENGE_RESULT is already on its way
@@ -541,7 +551,7 @@ func (h *Hub) acceptChallenge(c *Client, ch *challenge) string {
 // the room's password and privacy; the sender is already inside it.
 func (h *Hub) acceptInvite(c *Client, ch *challenge) string {
 	room := h.state.GetRoom(ch.roomID)
-	if room == nil || ch.from.user.CurrentRoom != room || inviteRefusal(ch.to, room) {
+	if room == nil || ch.from.user.CurrentRoom != room || inviteRefusal(ch.from.user, ch.to, room) {
 		return protocol.ChallengeUnavailable
 	}
 	if current := c.user.CurrentRoom; current != nil {

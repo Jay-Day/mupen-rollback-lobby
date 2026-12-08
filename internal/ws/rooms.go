@@ -1078,12 +1078,20 @@ func (h *Hub) handleRoomKick(c *Client, env protocol.Envelope) {
 		return
 	}
 	target := h.state.GetUser(req.UserID)
-	if target == nil || target.CurrentRoom == nil || target.CurrentRoom.ID != room.ID {
+	if target == nil {
+		return
+	}
+	owner := target.Primary()
+	if recipient := h.getClient(owner.ID); recipient != nil {
+		recipient.roomInviteMu.Lock()
+		defer recipient.roomInviteMu.Unlock()
+	}
+	if target.CurrentRoom != room {
 		slog.Debug("ROOM_KICK rejected: target not in this room",
 			"host", c.user.Username, "target", req.UserID, "room", room.ID)
 		return
 	}
-	if target.Primary().ID == c.user.ID {
+	if owner.ID == c.user.ID {
 		return // host can't kick themselves, or anyone on their own PC
 	}
 	if ok, retry := h.allowAction(c, ratelimit.ActionLobbyUpdate); !ok {
@@ -1095,6 +1103,11 @@ func (h *Hub) handleRoomKick(c *Client, env protocol.Envelope) {
 		IP: target.PublicIP, Text: c.user.Username + " (host) kicked " + target.Username})
 	for _, u := range target.Group() {
 		room.MarkKicked(u.ID, u.Username)
+	}
+	for _, ch := range h.challenges.takeWhere(func(ch *challenge) bool {
+		return ch.roomID == room.ID && ch.to.Primary() == owner
+	}) {
+		h.finishChallenge(ch, protocol.ChallengeCancelled)
 	}
 	h.removeUserFromRoom(target, room, "kicked")
 }
