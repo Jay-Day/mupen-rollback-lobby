@@ -31,6 +31,9 @@ type Client struct {
 	user *state.User
 	send chan []byte
 
+	// Orders this PC's room invitations and responses against a host kicking it.
+	roomInviteMu sync.Mutex
+
 	// Moderation: set once a connection authenticates via ADMIN_AUTH. This
 	// client's read loop reads them freely; it changes them under modMu,
 	// which other goroutines (the moderator website) take to read them
