@@ -36,6 +36,15 @@ func (h *Hub) logRoomCreated(room *state.Room, kind string) {
 	h.modlog.Event(e)
 }
 
+// logRoomRenamed records the host renaming the room.
+func (h *Hub) logRoomRenamed(room *state.Room, by *state.User, from, to string) {
+	if h.modlog == nil {
+		return
+	}
+	h.modlog.Event(modlog.Event{Type: modlog.EventRoomRenamed, RoomID: room.ID, Name: by.Username, IP: by.PublicIP,
+		Text: fmt.Sprintf("%s renamed the room from %q to %q", by.Username, from, to)})
+}
+
 func (h *Hub) logRoomJoined(room *state.Room, u *state.User, ip string) {
 	if h.modlog == nil {
 		return

@@ -213,6 +213,18 @@ func (r *Room) SetRollbackSettings(delay, prediction, pacing int, delayAuto, pre
 	r.PredictionAuto = predictionAuto
 }
 
+// SetName renames the room and reports whether the name changed. The caller
+// is responsible for host checks and for cleaning the name.
+func (r *Room) SetName(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Name == name {
+		return false
+	}
+	r.Name = name
+	return true
+}
+
 // SetLiveReplayEnabled updates the host's room-wide streaming choice and
 // reports whether it changed. The caller is responsible for host/state checks.
 func (r *Room) SetLiveReplayEnabled(enabled bool) bool {

@@ -31,6 +31,7 @@ const (
 	TypeRoomUpdateGameOptions    = "ROOM_UPDATE_GAME_OPTIONS"
 	TypeRoomUpdateJoinLimits     = "ROOM_UPDATE_JOIN_LIMITS"
 	TypeRoomUpdateMaxPlayers     = "ROOM_UPDATE_MAX_PLAYERS"
+	TypeRoomUpdateName           = "ROOM_UPDATE_NAME"
 	TypeRoomSwapSlots            = "ROOM_SWAP_SLOTS"
 	TypePingProbeRequest         = "PING_PROBE_REQUEST"
 	TypeMatchConnected           = "MATCH_CONNECTED"
@@ -470,6 +471,13 @@ type RoomUpdateMaxPlayersRequest struct {
 	MaxPlayers int `json:"maxPlayers"`
 }
 
+// RoomUpdateNameRequest renames the room. Host-only, in any state. The name
+// is cleaned, clipped and filtered as at ROOM_CREATE; one that's refused
+// leaves the room's name as it was.
+type RoomUpdateNameRequest struct {
+	Name string `json:"name"`
+}
+
 // RoomJoinLimitsPayload is ROOM_STATE's view of the room's join limits.
 // MaxPing is the highest ping to the host a joiner may have, in ms (0 takes
 // any); WiredOnly turns away a PC whose player is on Wi-Fi or cellular.
@@ -810,6 +818,9 @@ type RoomStatePayload struct {
 	// Resizable tells the host ROOM_UPDATE_MAX_PLAYERS works in this room
 	// (not quick match or challenge rooms). Older servers don't have it.
 	Resizable bool `json:"resizable,omitempty"`
+	// Renamable tells the host ROOM_UPDATE_NAME works in this room (not
+	// quick match rooms). Older servers don't have it.
+	Renamable bool `json:"renamable,omitempty"`
 	// GameOptionsOffered tells clients ROOM_UPDATE_GAME_OPTIONS works in this
 	// room (not quick match rooms). Older servers don't have it.
 	GameOptionsOffered bool `json:"gameOptionsOffered,omitempty"`

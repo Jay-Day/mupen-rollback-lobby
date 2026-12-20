@@ -488,6 +488,8 @@ func (h *Hub) dispatch(c *Client, env protocol.Envelope) {
 		h.handleRoomUpdateJoinLimits(c, env)
 	case protocol.TypeRoomUpdateMaxPlayers:
 		h.handleRoomUpdateMaxPlayers(c, env)
+	case protocol.TypeRoomUpdateName:
+		h.handleRoomUpdateName(c, env)
 	case protocol.TypeRoomSwapSlots:
 		h.handleRoomSwapSlots(c, env)
 	case protocol.TypePingProbeRequest:
