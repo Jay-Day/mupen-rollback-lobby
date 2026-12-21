@@ -86,10 +86,10 @@ type Hub struct {
 	// Which blocked chat lines reach the moderators' log (chatlog.go).
 	blockedLog *blockedChatLog
 
-	// Orders what each connection is told of the join limits lobby.json
-	// allows (HELLO_OK, JOIN_LIMITS_ALLOWED) against reloads, and guards
-	// Client.joinLimitsTold (joinlimits.go). Take before mu, never under it.
-	joinLimitsMu sync.Mutex
+	// Orders what each connection is told of the lobby switches (HELLO_OK,
+	// JOIN_LIMITS_ALLOWED, SPECTATOR_CHAT_FOR_PLAYERS) against reloads, and
+	// guards Client.switchesTold (switches.go). Take before mu, never under it.
+	switchesMu sync.Mutex
 }
 
 // SetModLog turns on the moderators' log. Call before Run.
@@ -120,7 +120,7 @@ func NewHub(s *state.State, udpPublicAddr string, iceConfig protocol.ICEConfigur
 		blockedLog:    newBlockedChatLog(),
 	}
 	h.broadcasts = newBroadcastManager(h)
-	// Players see join limits being turned on or off by a reload at once.
+	// Players hear at once when a reload changes a lobby switch.
 	settings.OnChange(h.settingsChanged)
 	return h
 }
@@ -170,7 +170,7 @@ func (h *Hub) Run(ctx context.Context) {
 			h.mu.Lock()
 			h.clients[c.user.ID] = c
 			h.mu.Unlock()
-			h.catchUpJoinLimits(c)
+			h.catchUpSwitches(c)
 		case c := <-h.unregister:
 			h.cleanupClient(c)
 		}
@@ -403,6 +403,7 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		LocalPlayers:  req.LocalPlayers,
 		Social:        req.Social,
 		SpectatorChat: req.SpectatorChat,
+		SpectatorChatLive: req.SpectatorChatLive,
 		RomHashes:     romHashSet(req.RomHashes),
 		SaveData:      req.SaveData,
 		GameOptions:   req.GameOptions,
@@ -439,12 +440,13 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 
 		LocalPlayers:      true,
 		Social:            true,
-		SpectatorChat:     true,
 		ChallengeSettings: true,
 		PMSettings:        true,
 		PingCheck:         true,
 		ChallengeLog:      true,
+		ViewerList:        true,
 	}
+	// With the lobby switches: joinLimits and spectatorChat.
 	h.sendHelloOK(c, env.ID, resp)
 
 	h.sendPresenceFull(c)

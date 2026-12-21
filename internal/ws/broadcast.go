@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,10 +37,11 @@ type broadcast struct {
 	closed     bool
 	liveFrame  int   // broadcaster's latest stamped live krec frame
 	written    int64 // spool bytes written, enforced against maxSpoolBytes
-	// The audience size last sent to the lobby (-1: none yet), so a change
-	// that leaves it the same (a viewer re-subscribing) isn't sent to
-	// everyone again. Written under roomListMu and mu.
-	published int
+	// The audience size last sent to the lobby (-1: none yet), and who it
+	// was, so a change that leaves both the same (a viewer re-subscribing)
+	// isn't sent to everyone again. Written under roomListMu and mu.
+	published    int
+	publishedIDs []uint64
 
 	// Latest complete savestate keyframe (compressed bytes) + the first krec input
 	// record to consume after restore, so a late spectator fast-forwards only the tail.
@@ -163,17 +165,37 @@ func newBroadcastManager(hub *Hub) *broadcastManager {
 
 // roomBroadcast reports the current broadcast and audience size for room lists.
 func (m *broadcastManager) roomBroadcast(roomID uint64) (matchID uint64, ok bool, viewerCount int) {
+	matchID, ok, viewerIDs := m.roomBroadcastViewers(roomID)
+	return matchID, ok, len(viewerIDs)
+}
+
+// roomBroadcastViewers is roomBroadcast with who the audience is.
+func (m *broadcastManager) roomBroadcastViewers(roomID uint64) (matchID uint64, ok bool, viewerIDs []uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, b := range m.byMatch {
 		if b.roomID == roomID {
 			b.mu.Lock()
-			count := len(b.spectators)
+			ids := b.viewerIDsLocked()
 			b.mu.Unlock()
-			return b.matchID, true, count
+			return b.matchID, true, ids
 		}
 	}
-	return 0, false, 0
+	return 0, false, nil
+}
+
+// viewerIDsLocked lists the spectators' user ids in ascending order, nil for
+// none. Call with b.mu held.
+func (b *broadcast) viewerIDsLocked() []uint64 {
+	if len(b.spectators) == 0 {
+		return nil
+	}
+	ids := make([]uint64, 0, len(b.spectators))
+	for id := range b.spectators {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // begin registers a new broadcast and opens its spool file. Returns false if
@@ -535,12 +557,15 @@ func (m *broadcastManager) notifyViewerCount(matchID uint64) {
 		return
 	}
 	b.mu.Lock()
+	ids := b.viewerIDsLocked()
 	payload := protocol.BroadcastViewerCountPayload{
 		MatchID:     b.matchID,
-		ViewerCount: len(b.spectators),
+		ViewerCount: len(ids),
+		ViewerIDs:   ids,
 	}
-	unchanged := b.published == payload.ViewerCount
+	unchanged := b.published == payload.ViewerCount && slices.Equal(b.publishedIDs, ids)
 	b.published = payload.ViewerCount
+	b.publishedIDs = ids
 	b.mu.Unlock()
 	if unchanged {
 		return // everyone already has this count
@@ -884,12 +909,29 @@ func (m *broadcastManager) spectateStop(userID, matchID uint64) {
 	}
 }
 
+// sharesSpectatorChat reports whether u is on its live replay's chat as one of
+// the match's players, and whether a viewer u was told the players read
+// along: lobby.json's spectatorChatForPlayers is on, and u's client can show
+// that (HELLO spectatorChat) and either follows the setting as it changes
+// (HELLO spectatorChatLive) or was told at login that it's on. It's read for
+// each line, so a reload that turns it off applies mid-match to everyone, and
+// one that turns it on to everyone but connections that logged in while it
+// was off and couldn't hear the change. Those stay out until they reconnect,
+// as players and as viewers, since their clients still say the players
+// can't read the chat.
+func (h *Hub) sharesSpectatorChat(u *state.User) bool {
+	return u.SpectatorChatWithPlayers() && h.cfg().SpectatorChatForPlayers
+}
+
 // spectatorChat relays a chat line to everyone on a live replay's chat: its
 // viewers, the sender included so it echoes like room chat, and the match's
 // players, who can answer. A viewer whose client still says the players can't read
 // this keeps that promise: their lines reach the other viewers only. A sender who's
 // neither watching nor playing a match being broadcast is ignored. toMatchID is
 // the match the line is for, zero when the client doesn't say (see chatBroadcastOf).
+// While lobby.json keeps players out of it, everyone is treated as a client
+// that can't show it (sharesSpectatorChat): viewers' lines reach viewers only,
+// and a player's line for their own match's viewers goes nowhere.
 //
 // It reports the match and room of the broadcast the line reached (for the
 // moderators' log), ok false when it went nowhere.
@@ -908,7 +950,7 @@ func (m *broadcastManager) spectatorChat(c *Client, toMatchID uint64, payload pr
 		recipients[sc.client] = struct{}{}
 	}
 	b.mu.Unlock()
-	if c.user.SpectatorChat {
+	if m.hub.sharesSpectatorChat(c.user) {
 		for _, player := range m.chatPlayersOf(b) {
 			recipients[player] = struct{}{}
 		}
@@ -930,7 +972,7 @@ func (m *broadcastManager) spectatorChat(c *Client, toMatchID uint64, payload pr
 func (m *broadcastManager) chatBroadcastOf(c *Client, toMatchID uint64) (*broadcast, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if match := c.user.CurrentMatch; match != nil && c.user.SpectatorChat && (toMatchID == 0 || toMatchID == match.ID) {
+	if match := c.user.CurrentMatch; match != nil && m.hub.sharesSpectatorChat(c.user) && (toMatchID == 0 || toMatchID == match.ID) {
 		if b := m.byMatch[match.ID]; b != nil {
 			return b, true
 		}
@@ -970,7 +1012,7 @@ func (m *broadcastManager) chatPlayersOf(b *broadcast) []*Client {
 	var out []*Client
 	for _, seat := range room.Players {
 		u := seat.User
-		if u == nil || u.Owner != nil || !u.SpectatorChat || u.CurrentMatch == nil || u.CurrentMatch.ID != b.matchID {
+		if u == nil || u.Owner != nil || !m.hub.sharesSpectatorChat(u) || u.CurrentMatch == nil || u.CurrentMatch.ID != b.matchID {
 			continue
 		}
 		if player := m.hub.getClient(u.ID); player != nil {

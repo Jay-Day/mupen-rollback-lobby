@@ -1597,7 +1597,7 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 		if r.Host != nil {
 			hostName = r.Host.Username
 		}
-		matchID, broadcasting, viewerCount := h.broadcasts.roomBroadcast(id)
+		matchID, broadcasting, viewerIDs := h.broadcasts.roomBroadcastViewers(id)
 		maxPing, wiredOnly := h.joinLimits(r)
 		payload.Rooms = append(payload.Rooms, protocol.RoomSummary{
 			ID:       id,
@@ -1617,7 +1617,8 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 			StartedAt:         r.StartedAtUnixMs(),
 			Broadcasting:      broadcasting,
 			MatchID:           matchID,
-			ViewerCount:       viewerCount,
+			ViewerCount:       len(viewerIDs),
+			ViewerIDs:         viewerIDs,
 			LateJoin:          players < max && !r.Private && roomAcceptsLateJoin(r),
 			Private:           r.Private,
 			MaxPing:           maxPing,

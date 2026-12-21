@@ -49,10 +49,10 @@ type Client struct {
 	// HELLO, before the hub registers the client.
 	connLogID int64
 
-	// The join limits this connection was last told hosts may set (HELLO_OK,
-	// JOIN_LIMITS_ALLOWED); nil until HELLO_OK is queued. Guarded by
-	// hub.joinLimitsMu.
-	joinLimitsTold *protocol.JoinLimitsAllowedPayload
+	// The lobby switches as this connection was last told them (HELLO_OK,
+	// JOIN_LIMITS_ALLOWED, SPECTATOR_CHAT_FOR_PLAYERS); nil until HELLO_OK is
+	// queued. Guarded by hub.switchesMu.
+	switchesTold *lobbySwitches
 
 	// Chat flood window. Only touched from this client's read loop, so no lock.
 	chatTimes []time.Time

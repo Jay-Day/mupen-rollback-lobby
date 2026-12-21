@@ -59,6 +59,15 @@ type Settings struct {
 	AllowRoomWiredOnly bool `json:"allowRoomWiredOnly"`
 	AllowRoomMaxPing   bool `json:"allowRoomMaxPing"`
 
+	// Whether a match's players share its live replay's spectator chat:
+	// they read what the viewers write and can answer. Off, the viewers chat
+	// among themselves and a player's line to them goes nowhere, whatever
+	// the clients say. Read for each line, so a reload applies mid-match.
+	// Clients hear it in HELLO_OK (spectatorChat, left out while off) and,
+	// when it changes, in SPECTATOR_CHAT_FOR_PLAYERS. Turning it on leaves out
+	// connections that logged in while it was off and can't hear that.
+	SpectatorChatForPlayers bool `json:"spectatorChatForPlayers"`
+
 	// Per-IP connect limits: more than ConnectAttempts within
 	// ConnectWindowSeconds bans the IP for ConnectBanSeconds, and one IP may
 	// hold at most MaxConnectionsPerIP connections at once.
@@ -148,6 +157,7 @@ func Defaults() *Settings {
 		QuickMatchWarmupSeconds:   5,
 		AllowRoomWiredOnly:        true,
 		AllowRoomMaxPing:          true,
+		SpectatorChatForPlayers:   true,
 		ConnectAttempts:           limits.Attempts,
 		ConnectWindowSeconds:      int(limits.Window / time.Second),
 		ConnectBanSeconds:         int(limits.BanDuration / time.Second),

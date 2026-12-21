@@ -152,6 +152,35 @@ func TestJoinLimitSwitches(t *testing.T) {
 	}
 }
 
+func TestSpectatorChatForPlayersSwitch(t *testing.T) {
+	if !Defaults().SpectatorChatForPlayers {
+		t.Fatal("players should share their spectators' chat by default")
+	}
+	for data, want := range map[string]bool{
+		``:                                   true,
+		`{}`:                                 true,
+		`{"allowRoomWiredOnly": false}`:      true,
+		`{"spectatorChatForPlayers": false}`: false,
+		`{"spectatorChatForPlayers": true}`:  true,
+	} {
+		s, unknown, err := Parse([]byte(data))
+		if err != nil || len(unknown) != 0 {
+			t.Fatalf("Parse(%s): %v, unknown %v", data, err, unknown)
+		}
+		if s.SpectatorChatForPlayers != want {
+			t.Fatalf("Parse(%s): spectatorChatForPlayers %v, want %v", data, s.SpectatorChatForPlayers, want)
+		}
+	}
+	if _, _, err := Parse([]byte(`{"spectatorChatForPlayers": "off"}`)); err == nil {
+		t.Error("a non-boolean spectatorChatForPlayers was accepted")
+	}
+	s, _, _ := Parse([]byte(`{"spectatorChatForPlayers": false}`))
+	changes := diff(Defaults(), s)
+	if len(changes) != 2 || changes[0] != "spectatorChatForPlayers" || changes[1] != "false (was true)" {
+		t.Fatalf("reload diff = %v", changes)
+	}
+}
+
 func TestStoreOnChange(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lobby.json")
 	st, err := Open(path)

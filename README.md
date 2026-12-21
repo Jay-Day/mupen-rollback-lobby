@@ -71,6 +71,7 @@ missing file or key uses the default:
   "quickMatchWarmupSeconds": 5,
   "allowRoomWiredOnly": true,
   "allowRoomMaxPing": true,
+  "spectatorChatForPlayers": true,
   "connectAttempts": 5,
   "connectWindowSeconds": 60,
   "connectBanSeconds": 300,
@@ -107,6 +108,7 @@ missing file or key uses the default:
 | `quickMatchWarmupSeconds` | 2-60. Pause between a quick match pairing and its start, for both clients to measure ping. |
 | `allowRoomWiredOnly` | `false` takes away the "wired only" join limit, which turns away PCs on Wi-Fi or cellular: rooms let those players in, room lists and rooms show the limit unset, and a host who sets it gets a room without it. A room keeps the setting it had and applies it again when this is `true` again, unless its host changed the room's limits in between. A change applies at once, to open rooms too; nobody needs to rejoin. |
 | `allowRoomMaxPing` | The same for the "max ping" join limit, which turns away players whose ping to the host is too high. Independent of `allowRoomWiredOnly`. |
+| `spectatorChatForPlayers` | Whether a match's players share its live replay's spectator chat, reading the viewers' lines and answering them. `false` keeps them out whatever their clients say: the viewers chat among themselves, and a player's line to them goes nowhere. Players still see how many watch and who (`ROOM_LIST`, `BROADCAST_VIEWER_COUNT`). Someone watching a replay of another match is one of its viewers either way. Read for each line, so a change applies mid-match, except that turning it on leaves out some older clients (see below). |
 | `connectAttempts`, `connectWindowSeconds`, `connectBanSeconds` | One IP connecting more than `connectAttempts` times within `connectWindowSeconds` is refused for `connectBanSeconds`. Loopback is exempt. |
 | `maxConnectionsPerIP` | Connections one IP may hold at once (4 lets a full room share a home NAT). |
 | `roomCreateLimit` ... `lobbyUpdateWindowSeconds` | 0-1000 requests per 1-3600 seconds. Per-IP limits on the requests that reach every player; 0 lifts one. See [Rate limits](#rate-limits). |
@@ -123,6 +125,20 @@ above). When a reload changes either, everyone logged in gets
 `JOIN_LIMITS_ALLOWED` with the same object, and the rooms that have that
 limit are sent again (room list, and room state to their players). Older
 clients ignore the message and simply see the limit unset.
+
+`HELLO_OK`'s `spectatorChat` is `true` while `spectatorChatForPlayers` is on
+and left out while it's off, as lobbies from before spectator chat did, so
+every client keeps its players out of the chat by itself. When a reload
+changes it, everyone logged in gets `SPECTATOR_CHAT_FOR_PLAYERS` with
+`{"on": true}` or `{"on": false}`. Clients that act on it say so with
+`"spectatorChatLive": true` in `HELLO`. Others, RMG-K builds from before the
+message, keep what `HELLO_OK` told them until they reconnect, so the server
+holds them to it: turning the setting off applies to everyone at once, but
+turning it on leaves out connections without `spectatorChatLive` that logged
+in while it was off. Watching, their lines reach the other viewers and not
+the players; playing, they get no viewers' lines and their own go nowhere.
+Their local players go with them. One that logged in while the setting was
+on is out only while it's off, since its client says the players read along.
 
 If an edit doesn't parse or a value is out of range, the server logs an error
 and keeps the previous settings; at startup an invalid file stops the server.

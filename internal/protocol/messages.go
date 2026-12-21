@@ -171,6 +171,11 @@ const (
 	// JoinLimitsAllowedPayload, to everyone logged in. HELLO_OK's joinLimits
 	// says it at login.
 	TypeJoinLimitsAllowed = "JOIN_LIMITS_ALLOWED"
+	// Whether a match's players share its spectators' chat changed
+	// (lobby.json): a SpectatorChatForPlayersPayload, to everyone logged in,
+	// though only clients that send HELLO spectatorChatLive act on it.
+	// HELLO_OK's spectatorChat says it at login.
+	TypeSpectatorChatForPlayers = "SPECTATOR_CHAT_FOR_PLAYERS"
 )
 
 // Failure reason codes
@@ -272,6 +277,11 @@ type HelloRequest struct {
 	// and tells spectators the players can read it. A spectator without it was
 	// promised they can't, so the players don't get that spectator's lines.
 	SpectatorChat bool `json:"spectatorChat,omitempty"`
+	// Advertises that this client handles SPECTATOR_CHAT_FOR_PLAYERS, so what it
+	// shows follows lobby.json's spectatorChatForPlayers as it changes. A client
+	// without it keeps what HELLO_OK said: if that left spectatorChat out, it
+	// stays out of the players' side of spectator chat until it reconnects.
+	SpectatorChatLive bool `json:"spectatorChatLive,omitempty"`
 	// Advertises support for matches that start from the host's save data.
 	// Such a match can't start, or take a late joiner, without it.
 	SaveData bool `json:"saveData,omitempty"`
@@ -501,6 +511,13 @@ type JoinLimitsAllowedPayload struct {
 	MaxPing   bool `json:"maxPing"`
 }
 
+// SpectatorChatForPlayersPayload is SPECTATOR_CHAT_FOR_PLAYERS: whether a
+// match's players now share its spectators' chat, as HELLO_OK's
+// spectatorChat says at login.
+type SpectatorChatForPlayersPayload struct {
+	On bool `json:"on"`
+}
+
 // RoomSaveDataPayload is ROOM_STATE's view of the room's save data option.
 type RoomSaveDataPayload struct {
 	Enabled bool     `json:"enabled"`
@@ -604,7 +621,10 @@ type HelloOKResponse struct {
 	LocalPlayers bool `json:"localPlayers,omitempty"`
 	// Social tells the client private messages and challenges work here.
 	Social bool `json:"social,omitempty"`
-	// SpectatorChat tells the client a match's players share its spectators' chat here.
+	// SpectatorChat tells the client a match's players share its spectators'
+	// chat here. Left out while lobby.json turns that off, as older servers
+	// do; SPECTATOR_CHAT_FOR_PLAYERS follows when it changes. To a client
+	// without HELLO spectatorChatLive, left out holds until it reconnects.
 	SpectatorChat bool `json:"spectatorChat,omitempty"`
 	// ChallengeSettings tells the client CHALLENGE_SETTINGS works here.
 	ChallengeSettings bool `json:"challengeSettings,omitempty"`
@@ -615,6 +635,9 @@ type HelloOKResponse struct {
 	PingCheck bool `json:"pingCheck,omitempty"`
 	// ChallengeLog tells the client CHALLENGE_MISSED is sent here.
 	ChallengeLog bool `json:"challengeLog,omitempty"`
+	// ViewerList tells the client ROOM_LIST and BROADCAST_VIEWER_COUNT name a
+	// live replay's viewers (viewerIds) here: absent there means nobody.
+	ViewerList bool `json:"viewerList,omitempty"`
 	// JoinLimits says which join limits hosts may set here right now; always
 	// sent, and JOIN_LIMITS_ALLOWED follows when it changes. Older servers
 	// don't send it: both are allowed there.
@@ -736,6 +759,10 @@ type RoomSummary struct {
 	Broadcasting bool     `json:"broadcasting,omitempty"` // a player is streaming this match for spectators
 	MatchID      uint64   `json:"matchId,omitempty"`      // current match id (set while in-game), for SPECTATE_START
 	ViewerCount  int      `json:"viewerCount,omitempty"`  // live replay audience; omitted at zero
+	// ViewerIDs are the lobby users ViewerCount counts, by presence id in
+	// ascending order, so a match's players and viewers can see who's
+	// watching. Omitted at zero; HELLO_OK viewerList says it's sent at all.
+	ViewerIDs []uint64 `json:"viewerIds,omitempty"`
 	// LateJoin marks an in-game room with a free seat that a late-join capable
 	// client may enter; the host can then add them to the running match.
 	LateJoin bool `json:"lateJoin,omitempty"`
@@ -1144,6 +1171,8 @@ type SpectateFailPayload struct {
 type BroadcastViewerCountPayload struct {
 	MatchID     uint64 `json:"matchId"`
 	ViewerCount int    `json:"viewerCount"`
+	// ViewerIDs: who ViewerCount counts, as in RoomSummary. Omitted at zero.
+	ViewerIDs []uint64 `json:"viewerIds,omitempty"`
 }
 
 // BroadcastKeyframeRequestPayload asks the broadcaster of MatchID for a fresh

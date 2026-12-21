@@ -231,45 +231,53 @@ func TestHelloOKSaysWhichJoinLimitsAreAllowed(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: no HELLO_OK", tc.cfg)
 		}
-		if !strings.Contains(string(env.Data), tc.wire) {
-			t.Fatalf("%s: HELLO_OK is %s, want it to hold %s", tc.cfg, env.Data, tc.wire)
+		if !strings.Contains(string(env.Data), tc.wire) || !strings.Contains(string(env.Data), `"viewerList":true`) {
+			t.Fatalf("%s: HELLO_OK is %s, want it to hold %s and the viewer list", tc.cfg, env.Data, tc.wire)
 		}
 	}
 }
 
-func TestJoinLimitsAllowedReachesAPlayerLoggingInDuringTheReload(t *testing.T) {
+func TestLobbySwitchesReachAPlayerLoggingInDuringTheReload(t *testing.T) {
 	f := newLateJoinFixture(t, 4)
 	reload := f.configured(`{}`)
 	c := &Client{hub: f.h, send: make(chan []byte, 64), ip: "192.168.1.20"}
 	// HELLO_OK is out, but the hub's loop hasn't listed the connection yet
 	// when the reload tells everyone.
 	hello(t, f.h, c, "mira")
-	reload(`{"allowRoomMaxPing": false}`)
+	reload(`{"allowRoomMaxPing": false, "spectatorChatForPlayers": false}`)
 	envs := drainClient(t, c)
-	if ok := payloadOf[protocol.HelloOKResponse](t, envs, protocol.TypeHelloOK); ok.JoinLimits != (protocol.JoinLimitsAllowedPayload{WiredOnly: true, MaxPing: true}) {
-		t.Fatalf("HELLO_OK joinLimits = %+v", ok.JoinLimits)
+	ok := payloadOf[protocol.HelloOKResponse](t, envs, protocol.TypeHelloOK)
+	if ok.JoinLimits != (protocol.JoinLimitsAllowedPayload{WiredOnly: true, MaxPing: true}) || !ok.SpectatorChat {
+		t.Fatalf("HELLO_OK joinLimits = %+v, spectatorChat %v", ok.JoinLimits, ok.SpectatorChat)
 	}
-	if hasType(envs, protocol.TypeJoinLimitsAllowed) {
-		t.Fatal("JOIN_LIMITS_ALLOWED reached a connection the hub hadn't listed")
+	if hasType(envs, protocol.TypeJoinLimitsAllowed) || hasType(envs, protocol.TypeSpectatorChatForPlayers) {
+		t.Fatalf("a connection the hub hadn't listed was told: %v", types(envs))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go f.h.Run(ctx) // lists it, and catches it up
-	select {
-	case raw := <-c.send:
-		var env protocol.Envelope
-		if err := json.Unmarshal(raw, &env); err != nil {
-			t.Fatal(err)
+	want := map[string]string{
+		protocol.TypeJoinLimitsAllowed:       `{"wiredOnly":true,"maxPing":false}`,
+		protocol.TypeSpectatorChatForPlayers: `{"on":false}`,
+	}
+	for len(want) > 0 {
+		select {
+		case raw := <-c.send:
+			var env protocol.Envelope
+			if err := json.Unmarshal(raw, &env); err != nil {
+				t.Fatal(err)
+			}
+			if data, ok := want[env.Type]; !ok || string(env.Data) != data {
+				t.Fatalf("got %s %s", env.Type, env.Data)
+			}
+			delete(want, env.Type)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("still waiting for %v after registration", want)
 		}
-		if env.Type != protocol.TypeJoinLimitsAllowed || string(env.Data) != `{"wiredOnly":true,"maxPing":false}` {
-			t.Fatalf("got %s %s", env.Type, env.Data)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no JOIN_LIMITS_ALLOWED after registration")
 	}
 	// Told once.
-	f.h.tellJoinLimitsAllowed()
+	f.h.tellSwitches()
 	if envs := drainClient(t, c); len(envs) != 0 {
 		t.Fatalf("told again: %+v", envs)
 	}
