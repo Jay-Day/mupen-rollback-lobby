@@ -356,7 +356,7 @@ func (h *Hub) handlePingCheckRequest(c *Client, env protocol.Envelope) {
 		return
 	}
 	// The ping limit is what this measures; the rest of the limits apply.
-	if reason := joinLimitsRefusal(c.user, room, 0, false); reason != "" {
+	if reason := h.joinLimitsRefusal(c.user, room, 0, false); reason != "" {
 		refuse(reason)
 		return
 	}

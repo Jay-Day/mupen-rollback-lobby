@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +48,16 @@ type Settings struct {
 	// Time between a quick match pairing and its auto-start, for both
 	// clients to measure ping and publish their rollback settings.
 	QuickMatchWarmupSeconds int `json:"quickMatchWarmupSeconds"`
+
+	// Whether room hosts may turn players away by connection type (wired
+	// only: no Wi-Fi or cellular) and by ping (a maximum ping to the host).
+	// While one is off, hosts can't set it, and rooms show it unset and take
+	// everyone it would have turned away; a room that had it keeps it for
+	// when it's back on, unless its host changes the room's limits meanwhile.
+	// Clients hear the values in HELLO_OK and, when they change, in
+	// JOIN_LIMITS_ALLOWED.
+	AllowRoomWiredOnly bool `json:"allowRoomWiredOnly"`
+	AllowRoomMaxPing   bool `json:"allowRoomMaxPing"`
 
 	// Per-IP connect limits: more than ConnectAttempts within
 	// ConnectWindowSeconds bans the IP for ConnectBanSeconds, and one IP may
@@ -134,6 +146,8 @@ func Defaults() *Settings {
 		MinClientVersion:          "0.9.13b",
 		LiveReplayKeyframeSeconds: 30,
 		QuickMatchWarmupSeconds:   5,
+		AllowRoomWiredOnly:        true,
+		AllowRoomMaxPing:          true,
 		ConnectAttempts:           limits.Attempts,
 		ConnectWindowSeconds:      int(limits.Window / time.Second),
 		ConnectBanSeconds:         int(limits.BanDuration / time.Second),
@@ -346,6 +360,9 @@ func (s *Settings) RoomListMinInterval() time.Duration {
 type Store struct {
 	path string
 	cur  atomic.Pointer[Settings]
+
+	hooksMu sync.Mutex
+	hooks   []func(old, cur *Settings) // see OnChange
 }
 
 // Open loads the settings file. A missing file gives the defaults; an
@@ -387,6 +404,25 @@ func (st *Store) Reload() {
 		return
 	}
 	slog.Info("lobby config reloaded", append([]any{"path", st.path}, changes...)...)
+	st.hooksMu.Lock()
+	hooks := slices.Clone(st.hooks)
+	st.hooksMu.Unlock()
+	for _, fn := range hooks {
+		fn(old, s)
+	}
+}
+
+// OnChange has fn called after each reload that changes any setting, with
+// the settings before and after it. fn runs on the goroutine that reloaded
+// (the file watcher's, one reload at a time), once Get returns the new
+// settings. A nil Store never reloads, so it ignores fn.
+func (st *Store) OnChange(fn func(old, cur *Settings)) {
+	if st == nil {
+		return
+	}
+	st.hooksMu.Lock()
+	defer st.hooksMu.Unlock()
+	st.hooks = append(st.hooks, fn)
 }
 
 func load(path string) (*Settings, []string, error) {

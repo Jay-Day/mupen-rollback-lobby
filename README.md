@@ -69,6 +69,8 @@ missing file or key uses the default:
   "liveReplayKeyframeSeconds": 30,
   "liveReplayKeyframeOnDemand": false,
   "quickMatchWarmupSeconds": 5,
+  "allowRoomWiredOnly": true,
+  "allowRoomMaxPing": true,
   "connectAttempts": 5,
   "connectWindowSeconds": 60,
   "connectBanSeconds": 300,
@@ -103,6 +105,8 @@ missing file or key uses the default:
 | `liveReplayKeyframeSeconds` | 10-600. How often a live replay broadcaster uploads a savestate keyframe; late viewers start from the latest one. Shorter means less catch-up for them and more upload for the broadcaster. Sent in `MATCH_BEGIN`, so it applies from the next match. RMG-K builds that don't read it use 30. |
 | `liveReplayKeyframeOnDemand` | `true` takes keyframes when viewers join instead of every `liveReplayKeyframeSeconds`. A viewer who joins when the cached keyframe is older than `liveReplayKeyframeSeconds` waits (up to 10 s) while the broadcaster takes a new one; everyone joining within the next `liveReplayKeyframeSeconds` gets that same keyframe. During a match's first `liveReplayKeyframeSeconds`, viewers replay from the start instead, which is no longer. Sent in `MATCH_BEGIN`, so turning it on or off applies from the next match; the age limit is read at each join. Broadcasters on RMG-K builds without it keep uploading on the timer. |
 | `quickMatchWarmupSeconds` | 2-60. Pause between a quick match pairing and its start, for both clients to measure ping. |
+| `allowRoomWiredOnly` | `false` takes away the "wired only" join limit, which turns away PCs on Wi-Fi or cellular: rooms let those players in, room lists and rooms show the limit unset, and a host who sets it gets a room without it. A room keeps the setting it had and applies it again when this is `true` again, unless its host changed the room's limits in between. A change applies at once, to open rooms too; nobody needs to rejoin. |
+| `allowRoomMaxPing` | The same for the "max ping" join limit, which turns away players whose ping to the host is too high. Independent of `allowRoomWiredOnly`. |
 | `connectAttempts`, `connectWindowSeconds`, `connectBanSeconds` | One IP connecting more than `connectAttempts` times within `connectWindowSeconds` is refused for `connectBanSeconds`. Loopback is exempt. |
 | `maxConnectionsPerIP` | Connections one IP may hold at once (4 lets a full room share a home NAT). |
 | `roomCreateLimit` ... `lobbyUpdateWindowSeconds` | 0-1000 requests per 1-3600 seconds. Per-IP limits on the requests that reach every player; 0 lifts one. See [Rate limits](#rate-limits). |
@@ -112,6 +116,13 @@ missing file or key uses the default:
 | `adminLoginMaxFailures` | 1-1000. Wrong moderator passwords in a row from one IP (the lobby's `/login`) before it is banned. |
 | `adminLoginBanSeconds` | 0-315360000. How long that ban lasts; 0 is for good. Loopback is never banned: it is locked out of moderator logins for 15 minutes instead. |
 | `blockAWS` | Refuse connections from AWS address space. The server downloads Amazon's `ip-ranges.json` at startup and every 12 hours; nothing is blocked until the first download succeeds. |
+
+Clients learn which join limits hosts may set from `HELLO_OK`, which always
+has `"joinLimits": {"wiredOnly": true, "maxPing": true}` (the two settings
+above). When a reload changes either, everyone logged in gets
+`JOIN_LIMITS_ALLOWED` with the same object, and the rooms that have that
+limit are sent again (room list, and room state to their players). Older
+clients ignore the message and simply see the limit unset.
 
 If an edit doesn't parse or a value is out of range, the server logs an error
 and keeps the previous settings; at startup an invalid file stops the server.

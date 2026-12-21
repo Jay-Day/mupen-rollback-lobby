@@ -49,9 +49,10 @@ func onWiFi(u *state.User) bool {
 // server can't measure the path between two players. From a client with ping
 // checks, only a measured ping is held to the limit: an estimate alone never
 // turns anyone away, and the in-room measurement gates Start anyway. Older
-// clients don't say which theirs is, so theirs is held to it as sent.
-func joinLimitsRefusal(u *state.User, room *state.Room, pingMs int, measured bool) string {
-	maxPing, wiredOnly := room.JoinLimits()
+// clients don't say which theirs is, so theirs is held to it as sent. A
+// limit lobby.json doesn't allow turns nobody away (joinLimits).
+func (h *Hub) joinLimitsRefusal(u *state.User, room *state.Room, pingMs int, measured bool) string {
+	maxPing, wiredOnly := h.joinLimits(room)
 	if wiredOnly {
 		for _, member := range u.Group() {
 			if onWiFi(member) {
@@ -166,6 +167,8 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 	if req.Visibility == "invite_only" {
 		visibility = state.VisibilityInviteOnly
 	}
+	// Clients that don't know lobby.json can turn a limit off still send it.
+	maxPing, wiredOnly := allowedJoinLimits(h.cfg(), clampJoinPing(req.MaxPing), req.WiredOnly)
 
 	room := &state.Room{
 		ID:         h.state.NextRoomID(),
@@ -184,8 +187,8 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 		PredictionAuto: true,
 		Visibility:     visibility,
 		Password:       req.Password,
-		MaxPing:        clampJoinPing(req.MaxPing),
-		WiredOnly:      req.WiredOnly,
+		MaxPing:        maxPing,
+		WiredOnly:      wiredOnly,
 		Players:        nil,
 		State:          state.RoomStateWaiting,
 		CreatedAt:      time.Now(),
@@ -209,7 +212,7 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 
 	// 1) Tell the host
 	c.sendEnvelope(protocol.TypeRoomCreated, env.ID, protocol.RoomCreatedResponse{RoomID: room.ID})
-	c.sendEnvelope(protocol.TypeRoomState, "", roomStatePayload(room))
+	c.sendEnvelope(protocol.TypeRoomState, "", h.roomState(room))
 
 	// 2) Broadcast the new room list and the state change of everyone seated
 	h.broadcastRoomList()
@@ -265,7 +268,7 @@ func (h *Hub) handleRoomJoin(c *Client, env protocol.Envelope) {
 		return
 	}
 	// Before the password: the limits are public, so there's no point asking.
-	if reason := joinLimitsRefusal(c.user, room, req.PingMs, req.PingMeasured); reason != "" {
+	if reason := h.joinLimitsRefusal(c.user, room, req.PingMs, req.PingMeasured); reason != "" {
 		c.sendRoomJoinFail(env.ID, reason)
 		return
 	}
@@ -298,7 +301,7 @@ func (h *Hub) announceRoomJoin(c *Client, room *state.Room, id string) {
 	h.logRoomJoined(room, c.user, c.ip)
 
 	// Tell the joiner first so their UI flips into the room view.
-	c.sendEnvelope(protocol.TypeRoomJoinOK, id, roomStatePayload(room))
+	c.sendEnvelope(protocol.TypeRoomJoinOK, id, h.roomState(room))
 
 	// Broadcast updated room state to everyone seated (including the joiner —
 	// keeps the joiner's view consistent with what other members see).
@@ -619,7 +622,8 @@ func (h *Hub) handleRoomUpdateLateJoin(c *Client, env protocol.Envelope) {
 
 // handleRoomUpdateJoinLimits changes who may join the room from now on.
 // Host-only, in any state: it only affects joins, so a running match is no
-// reason to wait. Players already seated stay.
+// reason to wait. Players already seated stay. A limit lobby.json doesn't
+// allow is left unset (clients that don't know that still send it).
 func (h *Hub) handleRoomUpdateJoinLimits(c *Client, env protocol.Envelope) {
 	var req protocol.RoomUpdateJoinLimitsRequest
 	if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -636,11 +640,11 @@ func (h *Hub) handleRoomUpdateJoinLimits(c *Client, env protocol.Envelope) {
 	if room.QuickMatch || room.Private {
 		return
 	}
-	maxPing := clampJoinPing(req.MaxPing)
-	if !room.SetJoinLimits(maxPing, req.WiredOnly) {
+	maxPing, wiredOnly := allowedJoinLimits(h.cfg(), clampJoinPing(req.MaxPing), req.WiredOnly)
+	if !room.SetJoinLimits(maxPing, wiredOnly) {
 		return
 	}
-	slog.Info("room join limits updated", "room", room.ID, "maxPing", maxPing, "wiredOnly", req.WiredOnly,
+	slog.Info("room join limits updated", "room", room.ID, "maxPing", maxPing, "wiredOnly", wiredOnly,
 		"by", c.user.Username)
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
@@ -720,7 +724,7 @@ func (h *Hub) handleRoomUpdateName(c *Client, env protocol.Envelope) {
 	}
 	name := cleanRoomName(req.Name)
 	if name == "" || h.roomNameBlocked(c, name) {
-		c.sendEnvelope(protocol.TypeRoomState, "", roomStatePayload(room))
+		c.sendEnvelope(protocol.TypeRoomState, "", h.roomState(room))
 		if name != "" {
 			c.notice("warn", "That room name was blocked by the chat filter.")
 		}
@@ -1594,7 +1598,7 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 			hostName = r.Host.Username
 		}
 		matchID, broadcasting, viewerCount := h.broadcasts.roomBroadcast(id)
-		maxPing, wiredOnly := r.JoinLimits()
+		maxPing, wiredOnly := h.joinLimits(r)
 		payload.Rooms = append(payload.Rooms, protocol.RoomSummary{
 			ID:       id,
 			Name:     name,
@@ -1627,7 +1631,7 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 
 // broadcastRoomState sends the full room state to every user currently in it.
 func (h *Hub) broadcastRoomState(room *state.Room) {
-	h.broadcastToRoom(room, protocol.TypeRoomState, roomStatePayload(room))
+	h.broadcastToRoom(room, protocol.TypeRoomState, h.roomState(room))
 }
 
 // broadcastToRoom sends a message to every seated player in the given room.
@@ -1651,6 +1655,19 @@ func (h *Hub) broadcastToRoom(room *state.Room, msgType string, data any) {
 	}
 }
 
+// roomState is ROOM_STATE (and ROOM_JOIN_OK) for room as players see it:
+// roomStatePayload, with only the join limits lobby.json allows. Send this.
+func (h *Hub) roomState(r *state.Room) protocol.RoomStatePayload {
+	out := roomStatePayload(r)
+	if out.JoinLimits != nil {
+		maxPing, wiredOnly := h.joinLimits(r)
+		out.JoinLimits = &protocol.RoomJoinLimitsPayload{MaxPing: maxPing, WiredOnly: wiredOnly}
+	}
+	return out
+}
+
+// roomStatePayload is room r as it's stored, join limits lobby.json may have
+// turned off included. Players are sent roomState.
 func roomStatePayload(r *state.Room) protocol.RoomStatePayload {
 	out := protocol.RoomStatePayload{
 		ID:                r.ID,

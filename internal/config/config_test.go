@@ -115,6 +115,83 @@ func TestReloadLogsChanges(t *testing.T) {
 	}
 }
 
+func TestJoinLimitSwitches(t *testing.T) {
+	if d := Defaults(); !d.AllowRoomWiredOnly || !d.AllowRoomMaxPing {
+		t.Fatalf("defaults: allowRoomWiredOnly %v, allowRoomMaxPing %v; want both on", d.AllowRoomWiredOnly, d.AllowRoomMaxPing)
+	}
+	for _, tc := range []struct {
+		data               string
+		wiredOnly, maxPing bool
+	}{
+		{``, true, true},
+		{`{}`, true, true},
+		{`{"minClientVersion": "0.9.15"}`, true, true},
+		{`{"allowRoomWiredOnly": false}`, false, true},
+		{`{"allowRoomMaxPing": false}`, true, false},
+		{`{"allowRoomWiredOnly": false, "allowRoomMaxPing": false}`, false, false},
+		{`{"allowRoomWiredOnly": true, "allowRoomMaxPing": true}`, true, true},
+	} {
+		s, unknown, err := Parse([]byte(tc.data))
+		if err != nil || len(unknown) != 0 {
+			t.Fatalf("Parse(%s): %v, unknown %v", tc.data, err, unknown)
+		}
+		if s.AllowRoomWiredOnly != tc.wiredOnly || s.AllowRoomMaxPing != tc.maxPing {
+			t.Fatalf("Parse(%s): allowRoomWiredOnly %v, allowRoomMaxPing %v; want %v, %v",
+				tc.data, s.AllowRoomWiredOnly, s.AllowRoomMaxPing, tc.wiredOnly, tc.maxPing)
+		}
+	}
+	for _, data := range []string{`{"allowRoomWiredOnly": "no"}`, `{"allowRoomMaxPing": 0}`} {
+		if _, _, err := Parse([]byte(data)); err == nil {
+			t.Errorf("Parse(%s) accepted it", data)
+		}
+	}
+	s, _, _ := Parse([]byte(`{"allowRoomMaxPing": false}`))
+	changes := diff(Defaults(), s)
+	if len(changes) != 2 || changes[0] != "allowRoomMaxPing" || changes[1] != "false (was true)" {
+		t.Fatalf("reload diff = %v", changes)
+	}
+}
+
+func TestStoreOnChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lobby.json")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type call struct{ old, cur *Settings }
+	var calls []call
+	st.OnChange(func(old, cur *Settings) {
+		if st.Get() != cur {
+			t.Error("the hook ran before Get returned the new settings")
+		}
+		calls = append(calls, call{old, cur})
+	})
+
+	write(t, path, `{"allowRoomWiredOnly": false}`)
+	st.Reload()
+	if len(calls) != 1 || !calls[0].old.AllowRoomWiredOnly || calls[0].cur.AllowRoomWiredOnly || !calls[0].cur.AllowRoomMaxPing {
+		t.Fatalf("after turning wired only off: %d calls %+v", len(calls), calls)
+	}
+	// Nothing changed, or the edit is broken: no call.
+	st.Reload()
+	write(t, path, `{"allowRoomWiredOnly": `)
+	st.Reload()
+	if len(calls) != 1 {
+		t.Fatalf("%d calls, want still 1", len(calls))
+	}
+	// Deleting the file brings the defaults back, which is a change.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	st.Reload()
+	if len(calls) != 2 || calls[1].old.AllowRoomWiredOnly || !calls[1].cur.AllowRoomWiredOnly {
+		t.Fatalf("after delete: %d calls %+v", len(calls), calls)
+	}
+
+	var none *Store
+	none.OnChange(func(old, cur *Settings) { t.Error("a nil store called its hook") })
+}
+
 func TestOutdatedMessageOverride(t *testing.T) {
 	s, _, err := Parse([]byte(`{"outdatedClientMessage": "Update at example.com"}`))
 	if err != nil {

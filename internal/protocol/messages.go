@@ -166,6 +166,11 @@ const (
 	TypePingCheckReply    = "PING_CHECK_REPLY"
 	TypePingCheckIncoming = "PING_CHECK_INCOMING"
 	TypePingCheckEnd      = "PING_CHECK_END"
+
+	// Which join limits hosts may set changed (lobby.json): a
+	// JoinLimitsAllowedPayload, to everyone logged in. HELLO_OK's joinLimits
+	// says it at login.
+	TypeJoinLimitsAllowed = "JOIN_LIMITS_ALLOWED"
 )
 
 // Failure reason codes
@@ -323,7 +328,8 @@ type RoomCreateRequest struct {
 	Pacing     int     `json:"pacing,omitempty"`
 	Visibility string  `json:"visibility,omitempty"`
 	Password   string  `json:"password,omitempty"`
-	// Join limits (see RoomJoinLimitsPayload). Zero and false take anyone.
+	// Join limits (see RoomJoinLimitsPayload). Zero and false take anyone, as
+	// does a limit the lobby doesn't allow (JoinLimitsAllowedPayload).
 	MaxPing   int  `json:"maxPing,omitempty"`
 	WiredOnly bool `json:"wiredOnly,omitempty"`
 }
@@ -459,7 +465,8 @@ type RoomUpdateGameOptionsRequest struct {
 }
 
 // RoomUpdateJoinLimitsRequest changes who may join the room from now on.
-// Host-only, in any state; players already seated stay.
+// Host-only, in any state; players already seated stay. A limit the lobby
+// doesn't allow (JoinLimitsAllowedPayload) is taken as unset.
 type RoomUpdateJoinLimitsRequest struct {
 	MaxPing   int  `json:"maxPing"`
 	WiredOnly bool `json:"wiredOnly"`
@@ -484,6 +491,14 @@ type RoomUpdateNameRequest struct {
 type RoomJoinLimitsPayload struct {
 	MaxPing   int  `json:"maxPing"`
 	WiredOnly bool `json:"wiredOnly"`
+}
+
+// JoinLimitsAllowedPayload says which join limits hosts may set on this
+// lobby (HELLO_OK's joinLimits, JOIN_LIMITS_ALLOWED). One that isn't allowed
+// is never applied, and rooms show it unset (0, false).
+type JoinLimitsAllowedPayload struct {
+	WiredOnly bool `json:"wiredOnly"`
+	MaxPing   bool `json:"maxPing"`
 }
 
 // RoomSaveDataPayload is ROOM_STATE's view of the room's save data option.
@@ -600,6 +615,10 @@ type HelloOKResponse struct {
 	PingCheck bool `json:"pingCheck,omitempty"`
 	// ChallengeLog tells the client CHALLENGE_MISSED is sent here.
 	ChallengeLog bool `json:"challengeLog,omitempty"`
+	// JoinLimits says which join limits hosts may set here right now; always
+	// sent, and JOIN_LIMITS_ALLOWED follows when it changes. Older servers
+	// don't send it: both are allowed there.
+	JoinLimits JoinLimitsAllowedPayload `json:"joinLimits"`
 }
 
 type LocalPlayerAddedPayload struct {

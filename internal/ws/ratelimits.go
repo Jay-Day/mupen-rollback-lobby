@@ -120,7 +120,7 @@ func (h *Hub) refuseRoomUpdate(c *Client, room *state.Room, retry time.Duration)
 	if !h.refusalDue(c, ratelimit.ActionRoomUpdate) {
 		return
 	}
-	c.sendEnvelope(protocol.TypeRoomState, "", roomStatePayload(room))
+	c.sendEnvelope(protocol.TypeRoomState, "", h.roomState(room))
 	c.notice("warn", tooFast("You're changing room settings too fast.", retry))
 }
 
