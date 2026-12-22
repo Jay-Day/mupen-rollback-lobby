@@ -72,6 +72,8 @@ missing file or key uses the default:
   "allowRoomWiredOnly": true,
   "allowRoomMaxPing": true,
   "spectatorChatForPlayers": true,
+  "rulesets": [],
+  "hiddenRulesets": [],
   "connectAttempts": 5,
   "connectWindowSeconds": 60,
   "connectBanSeconds": 300,
@@ -109,6 +111,8 @@ missing file or key uses the default:
 | `allowRoomWiredOnly` | `false` takes away the "wired only" join limit, which turns away PCs on Wi-Fi or cellular: rooms let those players in, room lists and rooms show the limit unset, and a host who sets it gets a room without it. A room keeps the setting it had and applies it again when this is `true` again, unless its host changed the room's limits in between. A change applies at once, to open rooms too; nobody needs to rejoin. |
 | `allowRoomMaxPing` | The same for the "max ping" join limit, which turns away players whose ping to the host is too high. Independent of `allowRoomWiredOnly`. |
 | `spectatorChatForPlayers` | Whether a match's players share its live replay's spectator chat, reading the viewers' lines and answering them. `false` keeps them out whatever their clients say: the viewers chat among themselves, and a player's line to them goes nowhere. Players still see how many watch and who (`ROOM_LIST`, `BROADCAST_VIEWER_COUNT`). Someone watching a replay of another match is one of its viewers either way. Read for each line, so a change applies mid-match, except that turning it on leaves out some older clients (see below). |
+| `rulesets` | Game settings presets ("rulesets" in the Game settings list) the lobby offers on top of the ones in the clients' game options packs, each for as long as you say. See [Rulesets](#rulesets). |
+| `hiddenRulesets` | Pack presets to take out of the clients' lists, by `game` and `id`. See [Rulesets](#rulesets). |
 | `connectAttempts`, `connectWindowSeconds`, `connectBanSeconds` | One IP connecting more than `connectAttempts` times within `connectWindowSeconds` is refused for `connectBanSeconds`. Loopback is exempt. |
 | `maxConnectionsPerIP` | Connections one IP may hold at once (4 lets a full room share a home NAT). |
 | `roomCreateLimit` ... `lobbyUpdateWindowSeconds` | 0-1000 requests per 1-3600 seconds. Per-IP limits on the requests that reach every player; 0 lifts one. See [Rate limits](#rate-limits). |
@@ -148,6 +152,99 @@ values. Unknown keys, usually typos, are logged as a warning and ignored.
 `admins.json` (`RMGK_ADMINS_PATH`) and the blocklist override
 (`RMGK_BLOCKLIST_PATH`) are re-read the same way, so moderators and blocked
 terms can be added without a restart.
+
+### Rulesets
+
+A ruleset is a preset in the Game settings list of Create Room and the room:
+a name for a set of game options that the host picks in one go. The clients'
+game options packs ship some (RMG-K's `Data/GameOptions`); `rulesets` adds
+more without a client update, for a tournament say, and `hiddenRulesets`
+takes shipped ones out. A ruleset can only combine options the clients
+already have: it names option ids and can't add a patch. A client offers it
+only when its pack for `game` has every option, so a ruleset with an option
+from a newer pack shows up for players who updated.
+
+An entry has a pack preset's fields (see the packs' README), plus `game`, the
+pack's `id`, and an optional `from` and `until` ([RFC 3339]: a date, `T`, a
+time and a zone, like `2026-12-28T00:00:00Z` or `2026-12-27T19:00:00-05:00`).
+It's offered from `from` until just before `until`; either can be left out.
+
+- `id`: 1-32 of `a-z`, `0-9` and `-`, not starting with `custom-` or `user-`
+  (custom packs' and hosts' own sets). Once per `game`. A ruleset with a
+  pack preset's `id` replaces that preset, which comes back when the entry
+  goes.
+- `label`: 1-48 characters on one line, without spaces around them.
+  `description`: up to 300 characters on one line.
+- `translations`: optional, `{"ja": {"label": ..., "description": ...}}`, up
+  to 16 languages.
+- `options`: 1-16 option ids, together with `withPlayers`'.
+- `stageLists`: optional, `{"<option id>": ...}` for each stage list option
+  in `options`: one of the option's preset lists (`"competitive"`), or a
+  stage list's share code (`"STG-4083-3FMJ-TVW"`, as the stage list
+  editor copies it, up to 256 characters).
+- `withPlayers`: optional, as in a pack: `[{"minPlayers": 4, "options":
+  [...], "description": ..., "translations": ...}]`, `minPlayers` 2, 3 or 4,
+  each once, descriptions up to 256 bytes.
+
+Up to 32 rulesets and 64 hidden presets, at most 64 KB together as sent.
+Keys a ruleset doesn't have are refused, unlike unknown top-level keys, so a
+misspelled `until` can't keep a ruleset up for good. The server checks only
+these rules: whether the options exist and go together is up to each
+client's pack, and a client leaves out a ruleset it can't use.
+
+A tournament week: the Maafia Monthly ruleset is offered from Dec 28 until
+Jan 4, Remix Tournament plays on Dream Land only for those days, and Vanilla
+Tournament is out of the list meanwhile:
+
+```json
+{
+  "rulesets": [
+    {
+      "id": "maafia-monthly",
+      "game": "smash-remix-2.0.1",
+      "label": "Maafia Monthly",
+      "description": "The bracket's stage list and Remix tournament settings.",
+      "options": ["stage-list", "skip-to-css", "tournament-profile"],
+      "stageLists": { "stage-list": "STG-4083-3FMJ-TVW" },
+      "withPlayers": [ { "minPlayers": 4, "options": ["teams-default"], "description": "starts on Team Battle" } ],
+      "from": "2026-12-28T00:00:00Z",
+      "until": "2027-01-04T00:00:00Z"
+    },
+    {
+      "id": "remix-tournament",
+      "game": "smash-remix-2.0.1",
+      "label": "Remix Tournament",
+      "options": ["stage-list", "skip-to-css", "tournament-profile"],
+      "stageLists": { "stage-list": "dream-land" },
+      "from": "2026-12-28T00:00:00Z",
+      "until": "2027-01-04T00:00:00Z"
+    }
+  ],
+  "hiddenRulesets": [ { "game": "smash-remix-2.0.1", "id": "vanilla-tournament" } ]
+}
+```
+
+On Jan 4 the first two leave the list on their own and the shipped Remix
+Tournament comes back; delete them, and the `hiddenRulesets` entry, after the
+event. A `hiddenRulesets` entry has no dates, and can't name a ruleset that's
+in `rulesets` (that one replaces the preset already).
+
+Nothing is enforced: a host still picks any set of options, and a room that
+picked a ruleset keeps its options and name when the ruleset changes or goes.
+Its name is checked against the chat filter when a host picks it, like any
+preset name, so one the filter blocks can't be picked; the server logs
+`ruleset name is blocked by the chat filter` when `lobby.json` has one.
+Quick matches have no game options.
+
+On the wire, `HELLO_OK` has `"gameRulesets": true`, and `GAME_RULESETS`
+follows it, also when there's nothing to offer:
+`{"rulesets": [...], "hidden": [{"game": ..., "id": ...}]}`. `rulesets` has
+the entries offered right now, as in `lobby.json` without `from` and
+`until`. Everyone logged in gets it again whenever that changes: on a reload
+that changes what's offered, and when the time passes a `from` or an `until`
+(the server keeps a timer for the next one). Older clients ignore it.
+
+[RFC 3339]: https://www.rfc-editor.org/rfc/rfc3339
 
 
 ## Rate limits

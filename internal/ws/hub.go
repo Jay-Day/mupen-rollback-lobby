@@ -90,6 +90,11 @@ type Hub struct {
 	// JOIN_LIMITS_ALLOWED, SPECTATOR_CHAT_FOR_PLAYERS) against reloads, and
 	// guards Client.switchesTold (switches.go). Take before mu, never under it.
 	switchesMu sync.Mutex
+	// Tells Run to set its ruleset timer again after a reload (rulesets.go).
+	rulesetsKick chan struct{}
+
+	// The wall clock, for when rulesets are offered; tests set their own.
+	now func() time.Time
 }
 
 // SetModLog turns on the moderators' log. Call before Run.
@@ -118,10 +123,13 @@ func NewHub(s *state.State, udpPublicAddr string, iceConfig protocol.ICEConfigur
 		settings:      settings,
 		roomListKick:  make(chan struct{}, 1),
 		blockedLog:    newBlockedChatLog(),
+		rulesetsKick:  make(chan struct{}, 1),
+		now:           time.Now,
 	}
 	h.broadcasts = newBroadcastManager(h)
 	// Players hear at once when a reload changes a lobby switch.
 	settings.OnChange(h.settingsChanged)
+	h.warnFilteredRulesets(h.cfg())
 	return h
 }
 
@@ -147,10 +155,20 @@ func (h *Hub) Run(ctx context.Context) {
 	roomList := time.NewTimer(time.Hour)
 	roomList.Stop()
 	defer roomList.Stop()
+	// The next ruleset from or until (rulesets.go), and what was offered
+	// when it was set.
+	rulesets := time.NewTimer(time.Hour)
+	defer rulesets.Stop()
+	offered := h.armRulesets(rulesets)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.rulesetsKick:
+			offered = h.armRulesets(rulesets)
+		case <-rulesets.C:
+			h.rulesetsDue(offered)
+			offered = h.armRulesets(rulesets)
 		case <-h.roomListKick:
 			if wait := h.flushRoomList(time.Now()); wait > 0 {
 				roomList.Reset(wait)
@@ -388,33 +406,33 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 	region := geo.RefineNorthAmerica(geo.RegionFromIP(c.ip), req.TzOffsetSeconds)
 
 	user := &state.User{
-		ID:            h.state.NextUserID(),
-		Username:      username,
-		State:         state.UserStateIdle,
-		PublicIP:      c.ip,
-		LocalIP:       req.LocalIP,
-		Region:        region,
-		Country:       geo.CountryFromIP(c.ip),
-		ClientVersion: clampString(req.ClientVersion, 32),
-		Connection:    clampString(req.Connection, 16),
-		Anonymous:     req.Anonymous,
-		ICESupported:  req.ICESupported,
-		LateJoin:      req.LateJoin,
-		LocalPlayers:  req.LocalPlayers,
-		Social:        req.Social,
-		SpectatorChat: req.SpectatorChat,
+		ID:                h.state.NextUserID(),
+		Username:          username,
+		State:             state.UserStateIdle,
+		PublicIP:          c.ip,
+		LocalIP:           req.LocalIP,
+		Region:            region,
+		Country:           geo.CountryFromIP(c.ip),
+		ClientVersion:     clampString(req.ClientVersion, 32),
+		Connection:        clampString(req.Connection, 16),
+		Anonymous:         req.Anonymous,
+		ICESupported:      req.ICESupported,
+		LateJoin:          req.LateJoin,
+		LocalPlayers:      req.LocalPlayers,
+		Social:            req.Social,
+		SpectatorChat:     req.SpectatorChat,
 		SpectatorChatLive: req.SpectatorChatLive,
-		RomHashes:     romHashSet(req.RomHashes),
-		SaveData:      req.SaveData,
-		GameOptions:   req.GameOptions,
-		GameOptionsMax: clampGameOptionsMax(req.GameOptionsMax),
-		NoChallenges:  req.NoChallenges,
+		RomHashes:         romHashSet(req.RomHashes),
+		SaveData:          req.SaveData,
+		GameOptions:       req.GameOptions,
+		GameOptionsMax:    clampGameOptionsMax(req.GameOptionsMax),
+		NoChallenges:      req.NoChallenges,
 		NoPrivateMessages: req.NoPrivateMessages,
-		PingCheck:     req.PingCheck,
-		ChallengeLog:  req.ChallengeLog,
-		JoinedAt:      time.Now(),
-		LastSeen:      time.Now(),
-		Send:          c.send,
+		PingCheck:         req.PingCheck,
+		ChallengeLog:      req.ChallengeLog,
+		JoinedAt:          time.Now(),
+		LastSeen:          time.Now(),
+		Send:              c.send,
 	}
 
 	if err := h.state.AddUser(user); err != nil {
@@ -445,8 +463,10 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		PingCheck:         true,
 		ChallengeLog:      true,
 		ViewerList:        true,
+		GameRulesets:      true,
 	}
-	// With the lobby switches: joinLimits and spectatorChat.
+	// With the lobby switches: joinLimits, spectatorChat, and GAME_RULESETS
+	// after it.
 	h.sendHelloOK(c, env.ID, resp)
 
 	h.sendPresenceFull(c)
@@ -938,16 +958,16 @@ func (h *Hub) handleChatHistory(c *Client, env protocol.Envelope) {
 
 func (h *Hub) presenceUserFromState(u *state.User) protocol.PresenceUser {
 	pu := protocol.PresenceUser{
-		ID:            u.ID,
-		Username:      u.Username,
-		State:         string(u.GetState()),
-		Region:        u.Region,
-		Country:       u.Country,
-		ClientVersion: u.ClientVersion,
-		Connection:    u.Connection,
-		PingToServer:  u.PingToServer,
-		Social:        u.Social,
-		NoChallenges:  u.ChallengesOff(),
+		ID:                u.ID,
+		Username:          u.Username,
+		State:             string(u.GetState()),
+		Region:            u.Region,
+		Country:           u.Country,
+		ClientVersion:     u.ClientVersion,
+		Connection:        u.Connection,
+		PingToServer:      u.PingToServer,
+		Social:            u.Social,
+		NoChallenges:      u.ChallengesOff(),
 		NoPrivateMessages: u.PrivateMessagesOff(),
 	}
 	// Withholding happens here, at the single choke point every presence

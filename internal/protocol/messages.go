@@ -176,6 +176,11 @@ const (
 	// though only clients that send HELLO spectatorChatLive act on it.
 	// HELLO_OK's spectatorChat says it at login.
 	TypeSpectatorChatForPlayers = "SPECTATOR_CHAT_FOR_PLAYERS"
+	// The game settings presets the lobby offers right now (lobby.json
+	// rulesets, hiddenRulesets): a GameRulesetsPayload, to each client right
+	// after HELLO_OK and to everyone logged in when they change. HELLO_OK's
+	// gameRulesets says it's sent.
+	TypeGameRulesets = "GAME_RULESETS"
 )
 
 // Failure reason codes
@@ -518,6 +523,55 @@ type SpectatorChatForPlayersPayload struct {
 	On bool `json:"on"`
 }
 
+// GameRulesetsPayload is GAME_RULESETS: the game settings presets
+// ("rulesets") the lobby offers right now on top of the clients' game options
+// packs, and the packs' presets it takes out. Both lists are always there,
+// empty for none. A client offers a ruleset only when its pack for Game has
+// every option the ruleset names; one with the id of one of the pack's
+// presets stands in for that preset.
+type GameRulesetsPayload struct {
+	Rulesets []GameRuleset       `json:"rulesets"`
+	Hidden   []HiddenGameRuleset `json:"hidden"`
+}
+
+// GameRuleset is one ruleset, with a game options pack preset's fields (see
+// RMG-K's Data/GameOptions/README.md) and Game, the id of the pack it's for.
+// A StageLists value is one of the option's preset lists or a share code
+// ("STG-...").
+type GameRuleset struct {
+	ID           string                     `json:"id"`
+	Game         string                     `json:"game"`
+	Label        string                     `json:"label"`
+	Description  string                     `json:"description,omitempty"`
+	Translations map[string]GameRulesetText `json:"translations,omitempty"`
+	Options      []string                   `json:"options"`
+	StageLists   map[string]string          `json:"stageLists,omitempty"`
+	WithPlayers  []GameRulesetExtra         `json:"withPlayers,omitempty"`
+}
+
+// GameRulesetText is a ruleset's, or a withPlayers entry's, text in one UI
+// language.
+type GameRulesetText struct {
+	Label       string `json:"label,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// GameRulesetExtra is a withPlayers entry: options a ruleset also turns on
+// when a match starts with at least MinPlayers players.
+type GameRulesetExtra struct {
+	MinPlayers   int                        `json:"minPlayers"`
+	Options      []string                   `json:"options"`
+	Description  string                     `json:"description,omitempty"`
+	Translations map[string]GameRulesetText `json:"translations,omitempty"`
+}
+
+// HiddenGameRuleset names a pack's preset the lobby takes out of the clients'
+// lists.
+type HiddenGameRuleset struct {
+	Game string `json:"game"`
+	ID   string `json:"id"`
+}
+
 // RoomSaveDataPayload is ROOM_STATE's view of the room's save data option.
 type RoomSaveDataPayload struct {
 	Enabled bool     `json:"enabled"`
@@ -642,6 +696,9 @@ type HelloOKResponse struct {
 	// sent, and JOIN_LIMITS_ALLOWED follows when it changes. Older servers
 	// don't send it: both are allowed there.
 	JoinLimits JoinLimitsAllowedPayload `json:"joinLimits"`
+	// GameRulesets tells the client GAME_RULESETS follows HELLO_OK here, even
+	// when the lobby offers no rulesets.
+	GameRulesets bool `json:"gameRulesets,omitempty"`
 }
 
 type LocalPlayerAddedPayload struct {

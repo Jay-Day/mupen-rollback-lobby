@@ -14,10 +14,12 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/ratelimit"
 )
 
@@ -67,6 +69,13 @@ type Settings struct {
 	// when it changes, in SPECTATOR_CHAT_FOR_PLAYERS. Turning it on leaves out
 	// connections that logged in while it was off and can't hear that.
 	SpectatorChatForPlayers bool `json:"spectatorChatForPlayers"`
+
+	// Game settings presets ("rulesets") the lobby offers on top of the
+	// clients' game options packs, each from and until when it says, and the
+	// packs' presets it takes out (rulesets.go). Clients hear the ones offered
+	// right now in GAME_RULESETS, again whenever that changes.
+	Rulesets       []Ruleset                    `json:"rulesets"`
+	HiddenRulesets []protocol.HiddenGameRuleset `json:"hiddenRulesets"`
 
 	// Per-IP connect limits: more than ConnectAttempts within
 	// ConnectWindowSeconds bans the IP for ConnectBanSeconds, and one IP may
@@ -302,7 +311,7 @@ func (s *Settings) validate() error {
 			return fmt.Errorf("%s must be %d-%d%s, got %d", f.name, f.min, f.max, f.unit, f.value)
 		}
 	}
-	return nil
+	return s.validateRulesets()
 }
 
 // AdminLoginPolicy is adminLoginMaxFailures and adminLoginBanSeconds: how
@@ -468,10 +477,26 @@ func diff(a, b *Settings) []any {
 	var out []any
 	for _, k := range keys {
 		if was, now := logValue(am[k]), logValue(bm[k]); was != now {
+			// Rulesets by name only: all of them would fill pages.
+			if k == "rulesets" {
+				was, now = rulesetNames(a), rulesetNames(b)
+				if was == now {
+					now += " edited"
+				}
+			}
 			out = append(out, k, now+" (was "+was+")")
 		}
 	}
 	return out
+}
+
+// rulesetNames lists s's rulesets as game/id, for the reload log line.
+func rulesetNames(s *Settings) string {
+	names := make([]string, 0, len(s.Rulesets))
+	for _, r := range s.Rulesets {
+		names = append(names, r.Game+"/"+r.ID)
+	}
+	return "[" + strings.Join(names, " ") + "]"
 }
 
 // logValue renders one setting for the reload log line: lists as JSON
