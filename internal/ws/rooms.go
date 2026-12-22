@@ -269,6 +269,7 @@ func (h *Hub) handleRoomJoin(c *Client, env protocol.Envelope) {
 		}
 		return
 	}
+	h.recordJoinPing(c.user, room, req)
 	h.announceRoomJoin(c, room, env.ID)
 }
 

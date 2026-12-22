@@ -20,6 +20,7 @@ const (
 	ActionSpectate    ActionKind = "spectate"     // SPECTATE_START
 	ActionRoomUpdate  ActionKind = "room_update"  // room settings and seat swaps (room-scoped)
 	ActionLobbyUpdate ActionKind = "lobby_update" // other lobby-wide fan-out: away toggles, kicks, ...
+	ActionPingReport  ActionKind = "ping_report"  // PING_REPORT samples filed in the learned ping table
 )
 
 // Rate allows Count requests per sliding Window. Count or Window <= 0 makes
@@ -72,6 +73,9 @@ var defaultRates = map[ActionKind]Rate{
 	ActionSpectate:    {Count: 10, Window: time.Minute},
 	ActionRoomUpdate:  {Count: 40, Window: 10 * time.Second},
 	ActionLobbyUpdate: {Count: 30, Window: time.Minute},
+	// A client reports each peer at most once per 10 minutes; a player
+	// clicking through rooms gets at most 16 ping checks a minute.
+	ActionPingReport: {Count: 30, Window: time.Minute},
 }
 
 // DefaultActionLimits returns the built-in thresholds. Each call returns a

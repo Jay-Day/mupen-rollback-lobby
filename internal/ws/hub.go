@@ -16,6 +16,7 @@ import (
 	"github.com/jay-day/rmgk-lobby/internal/geo"
 	"github.com/jay-day/rmgk-lobby/internal/moderation"
 	"github.com/jay-day/rmgk-lobby/internal/modlog"
+	"github.com/jay-day/rmgk-lobby/internal/pingstats"
 	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/ratelimit"
 	"github.com/jay-day/rmgk-lobby/internal/state"
@@ -64,6 +65,7 @@ type Hub struct {
 	matchmaker *matchmaker
 	challenges *challengeManager
 	pingChecks *pingCheckManager
+	pingStats  *pingstats.Store // the learned ping table (pingstats.go)
 	broadcasts *broadcastManager
 	mod        *moderation.Manager
 	settings   *config.Store // nil = built-in defaults
@@ -109,6 +111,7 @@ func NewHub(s *state.State, udpPublicAddr string, iceConfig protocol.ICEConfigur
 		matchmaker:    newMatchmaker(),
 		challenges:    newChallengeManager(),
 		pingChecks:    newPingCheckManager(sendPingCheckEnds),
+		pingStats:     pingstats.New(),
 		mod:           mod,
 		settings:      settings,
 		roomListKick:  make(chan struct{}, 1),
@@ -373,11 +376,14 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		}
 	}
 
-	// Resolve a coarse region bucket from the client's public IP, then split
-	// the North America country bucket into east/central/west using the
-	// client's reported standard UTC offset (country-level IP data cannot
-	// tell coasts apart).
-	region := geo.RefineNorthAmerica(geo.RegionFromIP(c.ip), req.TzOffsetSeconds)
+	// Resolve the country from the client's public IP (lobby.json's
+	// geoOverrides first), bucket it into a coarse region, then split the
+	// North America country bucket into east/central/west using the client's
+	// reported standard UTC offset (country-level IP data cannot tell coasts
+	// apart).
+	cfg := h.cfg()
+	country := geo.CountryFromIPWith(c.ip, cfg.CountryOverrides())
+	region := geo.RefineNorthAmerica(geo.RegionForCountry(country), req.TzOffsetSeconds)
 
 	user := &state.User{
 		ID:            h.state.NextUserID(),
@@ -386,7 +392,7 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		PublicIP:      c.ip,
 		LocalIP:       req.LocalIP,
 		Region:        region,
-		Country:       geo.CountryFromIP(c.ip),
+		Country:       country,
 		ClientVersion: clampString(req.ClientVersion, 32),
 		Connection:    clampString(req.Connection, 16),
 		Anonymous:     req.Anonymous,
@@ -436,8 +442,13 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		PMSettings:        true,
 		PingCheck:         true,
 		ChallengeLog:      true,
+		PingReports:       true,
+		LastMileProbes:    cfg.LastMileProbes,
 	}
 	c.sendEnvelope(protocol.TypeHelloOK, env.ID, resp)
+	if req.PingTable {
+		h.sendPingTable(c)
+	}
 
 	h.sendPresenceFull(c)
 	h.sendRoomListTo(c)
@@ -494,6 +505,8 @@ func (h *Hub) dispatch(c *Client, env protocol.Envelope) {
 		h.handlePingProbeRequest(c, env)
 	case protocol.TypePingCheckRequest:
 		h.handlePingCheckRequest(c, env)
+	case protocol.TypePingReport:
+		h.handlePingReport(c, env)
 	case protocol.TypeMatchConnected:
 		h.handleMatchConnected(c, env)
 	case protocol.TypeMatchPunchFailed:
@@ -690,6 +703,19 @@ func (h *Hub) handleHeartbeat(c *Client, env protocol.Envelope) {
 			u.SetPingToServer(req.PingToServer)
 		}
 	}
+	// The PC's last mile, like pingToServer, reaches the lobby with the next
+	// presence update of its players. The first one a connection reports
+	// goes out at once, so peers needn't wait for one; changes after that
+	// don't send anything. It is never reset, so that's once per connection
+	// and needs no budget.
+	lastMileNew := false
+	if req.LastMile > 0 {
+		for _, u := range group {
+			if u.SetLastMile(req.LastMile) == 0 {
+				lastMileNew = true
+			}
+		}
+	}
 
 	// AFK presence. Only the two "doing nothing" states flip to away — a
 	// seated/searching/playing user keeps their real state (those states are
@@ -709,14 +735,24 @@ func (h *Hub) handleHeartbeat(c *Client, env protocol.Envelope) {
 			flips = append(flips, u)
 		}
 	}
+	var announced map[*state.User]bool // presence updates already sent
 	if len(flips) > 0 {
 		if ok, _ := h.allowAction(c, ratelimit.ActionLobbyUpdate); ok {
+			announced = make(map[*state.User]bool, len(flips))
 			for _, u := range flips {
 				if req.Away {
 					u.SetState(state.UserStateAway)
 				} else {
 					u.SetState(state.UserStateIdle)
 				}
+				h.broadcastPresenceUpdated(u)
+				announced[u] = true
+			}
+		}
+	}
+	if lastMileNew {
+		for _, u := range group {
+			if !announced[u] {
 				h.broadcastPresenceUpdated(u)
 			}
 		}
@@ -934,6 +970,7 @@ func (h *Hub) presenceUserFromState(u *state.User) protocol.PresenceUser {
 		ClientVersion: u.ClientVersion,
 		Connection:    u.Connection,
 		PingToServer:  u.PingToServer,
+		LastMile:      u.GetLastMile(),
 		Social:        u.Social,
 		NoChallenges:  u.ChallengesOff(),
 		NoPrivateMessages: u.PrivateMessagesOff(),

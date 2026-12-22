@@ -54,6 +54,74 @@ Countries the region table doesn't list (most of Africa and the Middle East)
 and addresses with no country get no region (`""`), so clients show no
 estimate. Central America and the Caribbean count as `us-east`.
 
+The country comes from the embedded country-level database
+(`phuslu/iploc`); `geoOverrides` in lobby.json pins networks it places
+wrongly (see [Runtime settings](#runtime-settings-lobbyjson)).
+
+### Learned ping table
+
+Besides the region table, clients can estimate a ping from what players
+actually measured. Every field and message below is optional: a client that
+sends none of it works as before.
+
+- `HELLO_OK` carries `pingReports: true`. A client that holds a real measured
+  ping to another PC (a ping check sample, or ICE up in a room or match) may
+  then send `PING_REPORT` `{ "peerUserId": <id>, "rttMs": <1-2000> }`, at
+  most once per peer every 10 minutes.
+- The server files a report only when the two PCs (a local player counts as
+  its owner's PC) are different PCs behind different public addresses, share
+  a room or hold a ping check grant, and neither has asked to keep its
+  country to itself (`anonymous`: a cell's count changing after a match
+  would say where the opponent is). Anything else, and a report over the
+  `pingReport` budget, is dropped without a reply. Two addresses give at
+  most one sample every 6 hours (the first report wins; both ends report the
+  same link).
+- A `ROOM_JOIN` that says `pingMeasured` (from a client with ping checks)
+  files its `pingMs` to the room's host the same way, once the join
+  succeeds, so clients from before `PING_REPORT` contribute too.
+- Each sample is filed under the two PCs' places as the server sees them:
+  the country code, or for `US`, `CA` and `MX` the country and region
+  (`US:us-east`; just `US` without a region). Clients compute the same from
+  presence's `country` and `region`. A PC with no country gives no sample.
+- A pair of places (a cell) is published once it has at least 5 samples from
+  at least 3 different PC pairs. Its `ms` is the median of its newest 200
+  samples no older than 90 days, and `n` how many those are. When both PCs'
+  last miles (below) were known, a sample also records its backbone, the
+  round trip less both last miles (each counted as at most 80 ms; never below 0); `backboneMs` is their
+  median once 5 such samples exist, and left out before.
+- A client whose `HELLO` says `pingTable: true` gets the table once, right
+  after `HELLO_OK`:
+  `PING_TABLE` `{ "cells": [ { "a": "BR", "b": "US:us-east", "ms": 142, "backboneMs": 118, "n": 37 }, ... ] }`.
+  `a` <= `b`; a cell for two PCs in the same place has `a` == `b`. The
+  server builds the table when someone asks for it and reuses it for up to a
+  minute while new samples come in (up to an hour without any), so a new
+  sample shows up within a minute.
+
+Samples are kept in `pingstats.json` beside `bans.json` (`--ping-stats-path`
+picks another file; an empty path keeps them in memory only), written every 5
+minutes when they changed and at shutdown, through a temporary file so a
+crash never leaves half of one. The file holds no addresses and no names: per
+sample the two places, the round trip, the backbone, the time, and a short
+tag (6 hex digits) made from the two addresses with a random salt, so that
+different PC pairs can be counted across restarts (the salt is in the file
+too). The 6-hour limit per pair of addresses is kept in memory only. An
+unreadable file is logged and left alone, and the server runs with an empty
+table it doesn't save.
+
+### Last mile
+
+`HELLO_OK` `lastMileProbes` lists STUN endpoints (`host:port`, from
+lobby.json, default `["stun.cloudflare.com:3478"]`; left out when the list is
+empty). They are anycast, so the round trip to the nearest one approximates
+the player's own access latency (fiber, DSL, Wi-Fi) wherever the opponent is.
+Clients time them and send the result as `lastMile` (ms, 1-65535) in
+`HEARTBEAT`, next to `pingToServer`. The server keeps it per user, copies it
+to the PC's local players, and includes `lastMile` in presence wherever
+`pingToServer` is (left out while 0). A `HEARTBEAT` without it keeps the last
+value. Like `pingToServer`, later changes reach other players with the
+player's next presence update; the first value a connection reports is sent
+to everyone at once.
+
 
 ## Runtime settings (lobby.json)
 
@@ -85,6 +153,8 @@ missing file or key uses the default:
   "roomUpdateWindowSeconds": 10,
   "lobbyUpdateLimit": 30,
   "lobbyUpdateWindowSeconds": 60,
+  "pingReportLimit": 30,
+  "pingReportWindowSeconds": 60,
   "abuseBanStrikes": 40,
   "abuseBanWindowSeconds": 600,
   "abuseBanSeconds": 3600,
@@ -92,7 +162,9 @@ missing file or key uses the default:
   "roomListMinIntervalMs": 250,
   "adminLoginMaxFailures": 5,
   "adminLoginBanSeconds": 0,
-  "blockAWS": true
+  "blockAWS": true,
+  "lastMileProbes": ["stun.cloudflare.com:3478"],
+  "geoOverrides": []
 }
 ```
 
@@ -105,13 +177,15 @@ missing file or key uses the default:
 | `quickMatchWarmupSeconds` | 2-60. Pause between a quick match pairing and its start, for both clients to measure ping. |
 | `connectAttempts`, `connectWindowSeconds`, `connectBanSeconds` | One IP connecting more than `connectAttempts` times within `connectWindowSeconds` is refused for `connectBanSeconds`. Loopback is exempt. |
 | `maxConnectionsPerIP` | Connections one IP may hold at once (4 lets a full room share a home NAT). |
-| `roomCreateLimit` ... `lobbyUpdateWindowSeconds` | 0-1000 requests per 1-3600 seconds. Per-IP limits on the requests that reach every player; 0 lifts one. See [Rate limits](#rate-limits). |
+| `roomCreateLimit` ... `pingReportWindowSeconds` | 0-1000 requests per 1-3600 seconds. Per-IP limits on the requests that reach every player, and on ping reports; 0 lifts one. See [Rate limits](#rate-limits). |
 | `abuseBanStrikes`, `abuseBanWindowSeconds`, `abuseBanSeconds` | 0-1000 refused requests within 1-86400 seconds time the IP out for 1 second to 30 days; 0 strikes turns that off. See [Rate limits](#rate-limits). |
 | `abuseReportDays` | 1-365. Days the moderators' Rate limits report keeps an IP after its last refused request. |
 | `roomListMinIntervalMs` | 0-5000. The full room list goes to every player at most once per this many milliseconds; 0 sends one for every change. |
 | `adminLoginMaxFailures` | 1-1000. Wrong moderator passwords in a row from one IP (the lobby's `/login`) before it is banned. |
 | `adminLoginBanSeconds` | 0-315360000. How long that ban lasts; 0 is for good. Loopback is never banned: it is locked out of moderator logins for 15 minutes instead. |
 | `blockAWS` | Refuse connections from AWS address space. The server downloads Amazon's `ip-ranges.json` at startup and every 12 hours; nothing is blocked until the first download succeeds. |
+| `lastMileProbes` | Up to 8 STUN endpoints, `host:port` (a name, an IPv4 address, or `[IPv6]`), that clients time for their [last mile](#last-mile); sent in `HELLO_OK`, so a change reaches players at their next login. `[]` turns the feature off. |
+| `geoOverrides` | Up to 1000 `{ "cidr": "203.0.113.0/24", "country": "DO" }` entries (IPv4 or IPv6 networks, two-letter country codes) for networks the IP database places in the wrong country. Checked before the database when a player logs in (players already online keep theirs); the most specific network wins. They apply to private addresses too, which helps a local test rig. An entry that doesn't parse is logged as a warning and skipped; the rest apply. |
 
 If an edit doesn't parse or a value is out of range, the server logs an error
 and keeps the previous settings; at startup an invalid file stops the server.
@@ -144,6 +218,7 @@ second however many players cause changes.
 | `spectate` | Opening a live replay (each sends the viewer megabytes) | 10 per minute |
 | `roomUpdate` | Delay, prediction, live replay, late join and save data settings, seat swaps (seen only by the room) | 40 per 10 seconds |
 | `lobbyUpdate` | Going away and coming back, removing a player from a room, asking for the chat history | 30 per minute |
+| `pingReport` | `PING_REPORT`s that would be filed in the [learned ping table](#learned-ping-table) (dropped ones don't count) | 30 per minute |
 
 A match's live replay can start once (clients only ever ask once, when the
 match begins).
@@ -174,6 +249,7 @@ wait in seconds:
 | Watching a live replay | "Couldn't watch: You're opening live replays too fast. Try again in 40 seconds." |
 | Adding a player to a running game | "Couldn't add *name*: something went wrong (you're adding players too fast; try again in 30 seconds)." |
 | Going away or coming back | Nothing; the change shows up a heartbeat later. |
+| A ping report | Nothing; the report is dropped. |
 
 ### The automatic timeout
 
@@ -328,6 +404,7 @@ lines a minute, not every line.
 | `bans.json` | `RMGK_BANLIST_PATH` | Bans and timeouts, including the automatic ones. Read at startup, written on every change. |
 | `ratelimits.json` | `RMGK_RATELIMITS_PATH` | The Rate limits report. Defaults to the folder `bans.json` is in; `off` keeps it in memory only. |
 | `lobby.json` | `RMGK_CONFIG_PATH` | Runtime settings, including the request limits and the login ban. |
+| `pingstats.json` | `--ping-stats-path` (a flag) | The [learned ping table](#learned-ping-table)'s samples: no addresses, no names. Defaults to the folder `bans.json` is in; an empty path keeps them in memory only. |
 
 A systemd unit with `ProtectSystem=strict` must list the folder these are
 written to in `ReadWritePaths=`, or every write fails.
