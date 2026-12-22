@@ -533,6 +533,7 @@ func (h *Hub) acceptChallenge(c *Client, ch *challenge) string {
 		h.state.RemoveRoom(room.ID)
 		return protocol.ChallengeUnavailable
 	}
+	h.noteRoomActivity(room)
 	slog.Info("challenge accepted", "id", ch.id, "room", room.ID, "host", from.Username, "seats", seats)
 
 	payload := h.roomState(room)

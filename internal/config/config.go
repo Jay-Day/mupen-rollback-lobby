@@ -77,6 +77,19 @@ type Settings struct {
 	Rulesets       []Ruleset                    `json:"rulesets"`
 	HiddenRulesets []protocol.HiddenGameRuleset `json:"hiddenRulesets"`
 
+	// Idle rooms and matches (idle.go): a running match whose PCs have all
+	// reported no controller input for MatchIdleMinutes closes with its room,
+	// as long as every PC in it can report input; a room nobody is playing in
+	// closes after RoomIdleMinutes with nothing done in it; and no match runs
+	// longer than MatchMaxMinutes. 0 turns a rule off. The room's members are
+	// warned IdleWarningSeconds before (never more than half the shortest
+	// limit that's on). Read at each check, so a reload applies to rooms that
+	// are already waiting.
+	MatchIdleMinutes   int `json:"matchIdleMinutes"`
+	RoomIdleMinutes    int `json:"roomIdleMinutes"`
+	MatchMaxMinutes    int `json:"matchMaxMinutes"`
+	IdleWarningSeconds int `json:"idleWarningSeconds"`
+
 	// Per-IP connect limits: more than ConnectAttempts within
 	// ConnectWindowSeconds bans the IP for ConnectBanSeconds, and one IP may
 	// hold at most MaxConnectionsPerIP connections at once.
@@ -167,6 +180,10 @@ func Defaults() *Settings {
 		AllowRoomWiredOnly:        true,
 		AllowRoomMaxPing:          true,
 		SpectatorChatForPlayers:   true,
+		MatchIdleMinutes:          20,
+		RoomIdleMinutes:           120,
+		MatchMaxMinutes:           0,
+		IdleWarningSeconds:        120,
 		ConnectAttempts:           limits.Attempts,
 		ConnectWindowSeconds:      int(limits.Window / time.Second),
 		ConnectBanSeconds:         int(limits.BanDuration / time.Second),
@@ -310,6 +327,9 @@ func (s *Settings) validate() error {
 		if f.value < f.min || f.value > f.max {
 			return fmt.Errorf("%s must be %d-%d%s, got %d", f.name, f.min, f.max, f.unit, f.value)
 		}
+	}
+	if err := s.validateIdle(); err != nil {
+		return err
 	}
 	return s.validateRulesets()
 }

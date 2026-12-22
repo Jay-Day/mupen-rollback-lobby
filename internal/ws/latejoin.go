@@ -369,6 +369,8 @@ func (h *Hub) commitAdmission(room *state.Room, match *state.Match, admit *state
 
 	slog.Info("late join committed", "match", match.ID, "admit", admit.ID, "joiner", joiner.Username,
 		"slot", admit.Slot, "seats", len(group))
+	// Joining is input from the joiner's PC (idle.go).
+	h.noteMatchInput(room, match, joiner)
 
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()

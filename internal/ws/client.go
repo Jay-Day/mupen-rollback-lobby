@@ -70,6 +70,10 @@ type Client struct {
 
 	// PING_CHECK_REQUEST flood window. Same read-loop-only rule.
 	pingCheckTimes []time.Time
+
+	// When this connection's last MATCH_ACTIVITY counted (handleMatchActivity).
+	// Same read-loop-only rule.
+	matchActivityAt time.Time
 }
 
 const (

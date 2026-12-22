@@ -84,6 +84,8 @@ type Room struct {
 
 	kickedUserIDs   map[uint64]struct{} // active connection identity
 	kickedUsernames map[string]struct{} // survives reconnects with the same name
+
+	closed bool // the room has dissolved, or is dissolving (MarkClosed)
 }
 
 type RoomSeat struct {
@@ -484,6 +486,33 @@ func (r *Room) StartedAtUnixMs() int64 {
 		return 0
 	}
 	return r.StartedAt.UnixMilli()
+}
+
+// SeatedUsers returns everyone seated, in seat order, as a copy taken under
+// the lock: for goroutines other than the members' own (the hub's checks).
+func (r *Room) SeatedUsers() []*User {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]*User, 0, len(r.Players))
+	for _, seat := range r.Players {
+		if seat.User != nil {
+			out = append(out, seat.User)
+		}
+	}
+	return out
+}
+
+// MarkClosed claims the room's dissolving: true the first time only, so two
+// paths that end the room at once (the host leaving, an idle close) can't
+// both tell its members.
+func (r *Room) MarkClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.closed = true
+	return true
 }
 
 // PlayerUsernames returns the seated players' usernames in slot order.

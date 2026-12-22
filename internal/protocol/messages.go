@@ -88,6 +88,13 @@ const (
 	// checks the joiner could join, then lets the two PCs exchange probe
 	// ICE_SIGNALs for a while (see PingCheckRequest).
 	TypePingCheckRequest = "PING_CHECK_REQUEST"
+	// Idle rooms and matches. MATCH_ACTIVITY: a controller on this PC had real
+	// input in the running match since the last report (never the input
+	// itself). ROOM_STILL_HERE: a member's answer to a room's IDLE_WARNING,
+	// which counts as something done in the room. Only clients that send HELLO
+	// inputActivity send them.
+	TypeMatchActivity = "MATCH_ACTIVITY"
+	TypeRoomStillHere = "ROOM_STILL_HERE"
 )
 
 // Server → Client message types
@@ -181,6 +188,14 @@ const (
 	// after HELLO_OK and to everyone logged in when they change. HELLO_OK's
 	// gameRulesets says it's sent.
 	TypeGameRulesets = "GAME_RULESETS"
+	// Idle rooms and matches (lobby.json matchIdleMinutes, roomIdleMinutes,
+	// matchMaxMinutes): IDLE_WARNING tells a room's members it closes in
+	// secondsLeft unless something happens, IDLE_WARNING_CLEARED that it
+	// doesn't any more. Only to clients that send HELLO inputActivity; the
+	// close itself is ROOM_LEFT with ReasonIdle. HELLO_OK's idleClose says the
+	// lobby does this.
+	TypeIdleWarning        = "IDLE_WARNING"
+	TypeIdleWarningCleared = "IDLE_WARNING_CLEARED"
 )
 
 // Failure reason codes
@@ -228,6 +243,23 @@ const (
 	// else that would say how many players share a PC. No more than that, on
 	// purpose, like ChallengeUnavailable.
 	ReasonPingCheckUnavailable = "unavailable"
+	// ROOM_LEFT: the lobby closed the room for sitting idle (IDLE_WARNING).
+	ReasonIdle = "idle"
+)
+
+// IDLE_WARNING's scope: the running match, or the room while nobody plays.
+const (
+	IdleScopeMatch = "match"
+	IdleScopeRoom  = "room"
+)
+
+// IDLE_WARNING's rule: which lobby.json limit closes the room. Only
+// IdleRuleMatchMax can't be put off: input clears IdleRuleMatchIdle
+// (MATCH_ACTIVITY), anything done in the room clears IdleRuleRoomIdle.
+const (
+	IdleRuleMatchIdle = "matchIdle" // no controller input in the match (matchIdleMinutes)
+	IdleRuleMatchMax  = "matchMax"  // the match ran as long as one may (matchMaxMinutes)
+	IdleRuleRoomIdle  = "roomIdle"  // nothing done in the room (roomIdleMinutes)
 )
 
 // How a challenge ended, or why CHALLENGE_SEND was refused (ReasonNeedsUpdate
@@ -308,6 +340,10 @@ type HelloRequest struct {
 	// Advertises that this client keeps a log of challenges, so it hears through
 	// CHALLENGE_MISSED of the ones refused while its players were in a match.
 	ChallengeLog bool `json:"challengeLog,omitempty"`
+	// Advertises that this client reports controller input in its matches
+	// (MATCH_ACTIVITY) and shows IDLE_WARNING. A match is only closed for
+	// lack of input when every PC playing it sets this.
+	InputActivity bool `json:"inputActivity,omitempty"`
 }
 
 type HeartbeatRequest struct {
@@ -572,6 +608,40 @@ type HiddenGameRuleset struct {
 	ID   string `json:"id"`
 }
 
+// MatchActivityRequest is MATCH_ACTIVITY: someone on this PC gave real input
+// in match MatchID, which this PC plays in.
+type MatchActivityRequest struct {
+	MatchID uint64 `json:"matchId"`
+}
+
+// RoomStillHereRequest is ROOM_STILL_HERE: a member of room RoomID is still
+// there.
+type RoomStillHereRequest struct {
+	RoomID uint64 `json:"roomId"`
+}
+
+// IdleWarningPayload is IDLE_WARNING: room RoomID closes in SecondsLeft
+// under Rule (IdleRule*). Scope is IdleScopeMatch, with MatchID, while the
+// rule is about the running match. LimitMinutes is the rule's lobby.json
+// value, for the client's text.
+type IdleWarningPayload struct {
+	Scope        string `json:"scope"`
+	RoomID       uint64 `json:"roomId"`
+	MatchID      uint64 `json:"matchId,omitempty"`
+	SecondsLeft  int    `json:"secondsLeft"`
+	Rule         string `json:"rule"`
+	LimitMinutes int    `json:"limitMinutes"`
+}
+
+// IdleWarningClearedPayload is IDLE_WARNING_CLEARED: the room's last
+// IDLE_WARNING no longer holds (someone played or did something, the match
+// ended, or lobby.json changed). Scope and MatchID are the warning's.
+type IdleWarningClearedPayload struct {
+	Scope   string `json:"scope"`
+	RoomID  uint64 `json:"roomId"`
+	MatchID uint64 `json:"matchId,omitempty"`
+}
+
 // RoomSaveDataPayload is ROOM_STATE's view of the room's save data option.
 type RoomSaveDataPayload struct {
 	Enabled bool     `json:"enabled"`
@@ -699,6 +769,9 @@ type HelloOKResponse struct {
 	// GameRulesets tells the client GAME_RULESETS follows HELLO_OK here, even
 	// when the lobby offers no rulesets.
 	GameRulesets bool `json:"gameRulesets,omitempty"`
+	// IdleClose tells the client this lobby closes idle rooms and matches,
+	// with IDLE_WARNING first, and takes MATCH_ACTIVITY and ROOM_STILL_HERE.
+	IdleClose bool `json:"idleClose,omitempty"`
 }
 
 type LocalPlayerAddedPayload struct {

@@ -74,6 +74,10 @@ missing file or key uses the default:
   "spectatorChatForPlayers": true,
   "rulesets": [],
   "hiddenRulesets": [],
+  "matchIdleMinutes": 20,
+  "roomIdleMinutes": 120,
+  "matchMaxMinutes": 0,
+  "idleWarningSeconds": 120,
   "connectAttempts": 5,
   "connectWindowSeconds": 60,
   "connectBanSeconds": 300,
@@ -113,6 +117,10 @@ missing file or key uses the default:
 | `spectatorChatForPlayers` | Whether a match's players share its live replay's spectator chat, reading the viewers' lines and answering them. `false` keeps them out whatever their clients say: the viewers chat among themselves, and a player's line to them goes nowhere. Players still see how many watch and who (`ROOM_LIST`, `BROADCAST_VIEWER_COUNT`). Someone watching a replay of another match is one of its viewers either way. Read for each line, so a change applies mid-match, except that turning it on leaves out some older clients (see below). |
 | `rulesets` | Game settings presets ("rulesets" in the Game settings list) the lobby offers on top of the ones in the clients' game options packs, each for as long as you say. See [Rulesets](#rulesets). |
 | `hiddenRulesets` | Pack presets to take out of the clients' lists, by `game` and `id`. See [Rulesets](#rulesets). |
+| `matchIdleMinutes` | 5-1440, or 0 for off. A room closes when nobody playing its match has pressed anything for this long. Only for matches where every PC reports its input. See [Idle rooms and matches](#idle-rooms-and-matches). |
+| `roomIdleMinutes` | 10-10080, or 0 for off. A room closes when nobody has done anything in it for this long while it isn't playing. |
+| `matchMaxMinutes` | 30-10080, or 0 for off. A room closes when its match has run this long, input or not. |
+| `idleWarningSeconds` | 30-600. How long before one of those closes the room's members are warned; at most half the shortest of the three that's on. |
 | `connectAttempts`, `connectWindowSeconds`, `connectBanSeconds` | One IP connecting more than `connectAttempts` times within `connectWindowSeconds` is refused for `connectBanSeconds`. Loopback is exempt. |
 | `maxConnectionsPerIP` | Connections one IP may hold at once (4 lets a full room share a home NAT). |
 | `roomCreateLimit` ... `lobbyUpdateWindowSeconds` | 0-1000 requests per 1-3600 seconds. Per-IP limits on the requests that reach every player; 0 lifts one. See [Rate limits](#rate-limits). |
@@ -245,6 +253,84 @@ that changes what's offered, and when the time passes a `from` or an `until`
 (the server keeps a timer for the next one). Older clients ignore it.
 
 [RFC 3339]: https://www.rfc-editor.org/rfc/rfc3339
+
+### Idle rooms and matches
+
+Rooms left open with nobody using them close by themselves, for everyone in
+them, the way a room closes when its host leaves. Three rules, each turned
+off by setting it to 0:
+
+- `matchIdleMinutes` (default 20): nobody playing the room's match has
+  pressed anything for this long. Matches run between the players' PCs, so
+  the lobby only knows about input that the clients report. This rule
+  applies only while every PC in the match reports it. A PC on an older
+  build, joining the match or already in it, exempts the match until that PC
+  leaves.
+- `roomIdleMinutes` (default 120): nobody has done anything in the room for
+  this long while it isn't playing.
+- `matchMaxMinutes` (default 0, off): the match has run this long, input or
+  not. It's the only rule that reaches matches with PCs on older builds.
+
+The room's members are warned `idleWarningSeconds` (default 120) before a
+close. The warning is cut to half the shortest rule that's on, so a match
+isn't warned as it starts. A room never closes sooner than its warning said,
+even when a check came late. The server checks the rooms when a warning or
+close is due, at least every 15 seconds, and at once after a reload.
+
+What keeps a room open:
+
+- Match rules: a PC playing the match reporting input (`MATCH_ACTIVITY`,
+  about once a minute while someone plays), the match starting, and someone
+  joining it late. Spectators never count, and neither does anything else
+  done in the room during the match. A warning about `matchMaxMinutes` stays
+  until the match ends.
+- `roomIdleMinutes`: creating, joining or leaving the room; swapping seats;
+  room chat; a room setting changed by hand (game settings, a delay picked by
+  hand or Auto turned on, prediction, live replay, late join, join limits,
+  max players, name, save data, game options); starting a match; a match
+  ending; and `ROOM_STILL_HERE`, a member's answer to the warning. Auto
+  delay's own updates, which follow the measured ping, don't count, and
+  neither do watching, lobby chat or private messages.
+
+A reload applies at the check that follows it: a rule turned off or made
+longer takes its warning back, and one made shorter can warn right then.
+Quick match rooms follow the same rules. Their warmup is seconds long, so
+only `roomIdleMinutes` reaches one, after its match.
+
+On the wire, clients that report input say `"inputActivity": true` in
+`HELLO`, and `HELLO_OK` always has `"idleClose": true`. Such a client sends
+`MATCH_ACTIVITY` `{"matchId": 7}` when the match begins on it, at most
+about once a minute while someone at it plays, and right away on the first
+input after a warning. The server counts at most one a second per
+connection and ignores one for a match the sender isn't playing. These
+clients get the warnings:
+
+```
+IDLE_WARNING          {"scope":"match","roomId":3,"matchId":7,"secondsLeft":120,"rule":"matchIdle","limitMinutes":20}
+IDLE_WARNING          {"scope":"match","roomId":3,"matchId":7,"secondsLeft":120,"rule":"matchMax","limitMinutes":240}
+IDLE_WARNING          {"scope":"room","roomId":3,"secondsLeft":120,"rule":"roomIdle","limitMinutes":120}
+IDLE_WARNING_CLEARED  {"scope":"match","roomId":3,"matchId":7}
+IDLE_WARNING_CLEARED  {"scope":"room","roomId":3}
+ROOM_STILL_HERE       {"roomId":3}          (client to server)
+```
+
+`secondsLeft` counts from when the message is sent. Closing sends every
+member `ROOM_LEFT` `{"reason":"idle"}`; the players still in the match also
+get `MATCH_PEER_LEFT` with reason `idle` for the host's PC first, and the
+match's live replay viewers get `SPECTATE_END` `match_over`.
+
+Older clients show none of these. Instead, the warning reaches them as a
+room chat line from "Lobby", which also shows over the game, for example
+"Nothing has happened in this room for 2 hours. It closes in 2 minutes
+unless someone chats or changes a setting." Just before the close they get
+a `MOD_NOTICE` that shows in their lobby chat, like "Your room was closed:
+nothing happened in it for 2 hours.", since they show nothing for
+`ROOM_LEFT`'s reason. Nothing tells them that a warning was taken back.
+Every release the lobby admits stops its game when it leaves the room.
+
+The server logs `idle warning`, `idle warning cleared` and `idle room closed`
+(with the room, its match, the rule, how long it was idle and the members),
+and the moderators' log shows the room's game and the room as ended `idle`.
 
 
 ## Rate limits

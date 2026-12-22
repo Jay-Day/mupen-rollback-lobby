@@ -203,6 +203,7 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 	}
 
 	h.state.AddRoom(room)
+	h.noteRoomActivity(room)
 	h.dequeueQuickMatch(c)
 
 	slog.Info("room created",
@@ -299,6 +300,7 @@ func (h *Hub) announceRoomJoin(c *Client, room *state.Room, id string) {
 		"id", room.ID, "user", c.user.Username,
 		"slot", len(room.Players), "of", room.MaxPlayers)
 	h.logRoomJoined(room, c.user, c.ip)
+	h.noteRoomActivity(room)
 
 	// Tell the joiner first so their UI flips into the room view.
 	c.sendEnvelope(protocol.TypeRoomJoinOK, id, h.roomState(room))
@@ -425,6 +427,7 @@ func (h *Hub) handleRoomUpdateSettings(c *Client, env protocol.Envelope) {
 		req.Pacing = maxPacing
 	}
 
+	byHand := delayByHand(room, c.user, req.DelayAuto)
 	seatChanged := setGroupDelay(room, c.user, req.Delay, req.DelayAuto)
 	sharedUnchanged := room.Delay == req.Delay && room.Prediction == req.Prediction &&
 		room.Pacing == req.Pacing &&
@@ -440,6 +443,9 @@ func (h *Hub) handleRoomUpdateSettings(c *Client, env protocol.Envelope) {
 		"delayAuto", req.DelayAuto, "predAuto", req.PredictionAuto, "by", c.user.Username)
 
 	h.broadcastRoomState(room)
+	if !sharedUnchanged || byHand {
+		h.noteRoomActivity(room)
+	}
 }
 
 // acceptsRollbackSettings reports whether a room takes delay and prediction
@@ -470,12 +476,16 @@ func (h *Hub) handleRoomUpdateDelay(c *Client, env protocol.Envelope) {
 	} else if req.Delay > maxDelay {
 		req.Delay = maxDelay
 	}
+	byHand := delayByHand(room, c.user, req.DelayAuto)
 	if !setGroupDelay(room, c.user, req.Delay, req.DelayAuto) {
 		return
 	}
 	slog.Info("player frame delay updated", "room", room.ID, "delay", req.Delay,
 		"delayAuto", req.DelayAuto, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	if byHand {
+		h.noteRoomActivity(room)
+	}
 }
 
 // handleRoomUpdatePlayerSettings is retained for compatibility with clients
@@ -499,6 +509,7 @@ func (h *Hub) handleRoomUpdatePlayerSettings(c *Client, env protocol.Envelope) {
 	} else if req.Delay > maxDelay {
 		req.Delay = maxDelay
 	}
+	byHand := delayByHand(room, c.user, req.DelayAuto)
 	delayChanged := setGroupDelay(room, c.user, req.Delay, req.DelayAuto)
 	predictionChanged := false
 	if room.Host != nil && room.Host.ID == c.user.ID {
@@ -516,6 +527,9 @@ func (h *Hub) handleRoomUpdatePlayerSettings(c *Client, env protocol.Envelope) {
 		"delay", req.Delay, "delayAuto", req.DelayAuto,
 		"roomPredictionChanged", predictionChanged, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	if predictionChanged || byHand {
+		h.noteRoomActivity(room)
+	}
 }
 
 // handleRoomUpdatePrediction stores the room-wide prediction window. The
@@ -555,6 +569,7 @@ func (h *Hub) handleRoomUpdatePrediction(c *Client, env protocol.Envelope) {
 		"prediction", req.Prediction, "predictionAuto", req.PredictionAuto,
 		"by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // handleRoomUpdateLiveReplay publishes the host's pre-match streaming choice
@@ -586,6 +601,7 @@ func (h *Hub) handleRoomUpdateLiveReplay(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room live replay updated", "room", room.ID, "enabled", req.Enabled, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // handleRoomUpdateLateJoin turns late join on or off for the room's next
@@ -618,6 +634,7 @@ func (h *Hub) handleRoomUpdateLateJoin(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room late join updated", "room", room.ID, "enabled", req.Enabled, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // handleRoomUpdateJoinLimits changes who may join the room from now on.
@@ -648,6 +665,7 @@ func (h *Hub) handleRoomUpdateJoinLimits(c *Client, env protocol.Envelope) {
 		"by", c.user.Username)
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
+	h.noteRoomActivity(room)
 }
 
 // roomResizable reports whether the host may change the room's seat count:
@@ -690,6 +708,7 @@ func (h *Hub) handleRoomUpdateMaxPlayers(c *Client, env protocol.Envelope) {
 	slog.Info("room size updated", "room", room.ID, "max", req.MaxPlayers, "by", c.user.Username)
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
+	h.noteRoomActivity(room)
 }
 
 // roomRenamable reports whether the host may rename the room: a quick match
@@ -744,6 +763,7 @@ func (h *Hub) handleRoomUpdateName(c *Client, env protocol.Envelope) {
 			h.broadcastPresenceUpdated(seat.User)
 		}
 	}
+	h.noteRoomActivity(room)
 }
 
 // Save data limits, matching the client's: the cartridge saves a match can
@@ -816,6 +836,7 @@ func (h *Hub) handleRoomUpdateSaveData(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room save data updated", "room", room.ID, "enabled", req.Enabled, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // roomPlayersTakeSaveData reports whether every seated player can play the
@@ -941,6 +962,7 @@ func (h *Hub) handleRoomUpdateGameOptions(c *Client, env protocol.Envelope) {
 	slog.Info("room game options updated", "room", room.ID, "options", ids, "preset", presetID, "by", c.user.Username)
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
+	h.noteRoomActivity(room)
 }
 
 // parseGameOptions checks the host's list and returns it as the room keeps it.
@@ -1131,6 +1153,7 @@ func (h *Hub) handleRoomSwapSlots(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room slots swapped", "room", room.ID, "a", req.SlotA, "b", req.SlotB, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // handleRoomKick lets the host remove another player from the room (and the
@@ -1220,6 +1243,7 @@ func (h *Hub) startMatchInRoom(room *state.Room, initiator string) {
 	room.MarkStarted()
 	room.SetState(state.RoomStateInGame)
 	h.logGameStarted(room, match)
+	h.noteMatchBegan(room, match)
 
 	// Push the new room state first so clients know we've left "waiting".
 	h.broadcastRoomState(room)
@@ -1325,15 +1349,18 @@ func (h *Hub) removeUserFromRoom(u *state.User, room *state.Room, reason string)
 	// host can end the room themselves when they're done. GekkoNet feeds zero
 	// input for the dropped actor(s) so the abandoned slots simply go idle.
 	dissolve := room.Host != nil && room.Host.ID == u.ID
-	if dissolve {
+	// Two paths can end a room at once (its host leaving as an idle close
+	// runs, say): only the first tells its members and removes it.
+	alreadyClosed := dissolve && !room.MarkClosed()
+	if dissolve && !alreadyClosed {
 		slog.Info("dissolving room",
 			"id", room.ID, "trigger", u.Username, "reason", reason,
 			"remaining_seats", len(room.Players))
-		// Members normally see "host_left"; a moderator close is surfaced as
-		// its own reason so clients can attribute it correctly.
+		// Members normally see "host_left"; a moderator or idle close is
+		// surfaced as its own reason so clients can attribute it correctly.
 		memberReason := "host_left"
-		if reason == "admin_closed" {
-			memberReason = "admin_closed"
+		if reason == "admin_closed" || reason == protocol.ReasonIdle {
+			memberReason = reason
 		}
 		// Snapshot first: unseatUser mutates room.Players while we iterate.
 		seats := append([]*state.RoomSeat(nil), room.Players...)
@@ -1347,13 +1374,18 @@ func (h *Hub) removeUserFromRoom(u *state.User, room *state.Room, reason string)
 			sendRoomLeft(member, memberReason)
 		}
 		h.state.RemoveRoom(room.ID)
+		if matchID != 0 {
+			h.state.RemoveMatch(matchID)
+		}
+		h.idle.forget(room)
 		h.logRoomLeft(room, u, reason)
 		h.modlog.RoomClosed(room.ID, room.Name, gameEndReason(room, reason),
 			"Room \""+room.Name+"\" closed: "+roomClosedText(reason))
-	} else {
+	} else if !dissolve {
 		h.logRoomLeft(room, u, reason)
 		// Otherwise the room still exists; push updated state to remaining members.
 		h.broadcastRoomState(room)
+		h.noteRoomActivity(room)
 	}
 
 	// End any broadcast tied to the match this user just left. A host-dissolve
@@ -1450,8 +1482,9 @@ func (h *Hub) broadcastMatchPeerLeft(room *state.Room, departing *state.User, ma
 	// Skip kicks — those carry their own host-removal notice, and a kicked player
 	// didn't choose to drop. This is the single chokepoint every drop funnels
 	// through (Drop Game, Leave mid-match, window-close, disconnect), so it fires
-	// once per drop regardless of how the player left.
-	if reason != "kicked" {
+	// once per drop regardless of how the player left. Nor when the lobby
+	// closed an idle room: nobody dropped.
+	if reason != "kicked" && reason != protocol.ReasonIdle {
 		h.sendRoomChatAs(room, departing, "I dropped from the game.")
 	}
 	h.modlog.GamePlayerLeft(matchID, departing.ID, reason)
@@ -1537,6 +1570,7 @@ func (h *Hub) handleMatchFinished(c *Client, env protocol.Envelope) {
 	h.state.RemoveMatch(match.ID)
 	h.broadcasts.endByMatch(match.ID) // host ended the match → stop any broadcast
 	room.SetState(state.RoomStateWaiting)
+	h.noteMatchEnded(room)
 	for _, seat := range room.Players {
 		if seat.User == nil || seat.User.Primary() == c.user {
 			continue

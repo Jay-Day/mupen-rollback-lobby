@@ -62,6 +62,10 @@ type User struct {
 	// share its spectators' chat; see SpectatorChatWithPlayers. Owner only.
 	SpectatorChatLive    bool
 	spectatorChatAtLogin bool
+	// The PC reports controller input in its matches (MATCH_ACTIVITY) and
+	// shows IDLE_WARNING (HELLO inputActivity). Owner only, like
+	// SpectatorChatLive.
+	InputActivity bool
 
 	// The games this client has, by upper-case MD5, from HELLO. Set once and
 	// only read afterwards.

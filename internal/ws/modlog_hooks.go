@@ -53,10 +53,10 @@ func (h *Hub) logRoomJoined(room *state.Room, u *state.User, ip string) {
 		Text: u.Username + " joined the room"})
 }
 
-// logRoomLeft records u leaving. Kicks and moderator closes have their own
-// lines.
+// logRoomLeft records u leaving. Kicks, moderator closes and idle closes have
+// their own lines.
 func (h *Hub) logRoomLeft(room *state.Room, u *state.User, reason string) {
-	if h.modlog == nil || reason == "kicked" || reason == "admin_closed" {
+	if h.modlog == nil || reason == "kicked" || reason == "admin_closed" || reason == "idle" {
 		return
 	}
 	text := " left the room"
@@ -99,6 +99,8 @@ func gameEndReason(room *state.Room, reason string) string {
 		return modlog.EndHostLeft
 	case "admin_closed":
 		return modlog.EndModerator
+	case "idle":
+		return modlog.EndIdle
 	}
 	return reason
 }
@@ -111,6 +113,8 @@ func roomClosedText(reason string) string {
 		return "the host disconnected"
 	case "admin_closed":
 		return "closed by a moderator"
+	case "idle":
+		return "closed by the lobby for sitting idle"
 	}
 	return reason
 }

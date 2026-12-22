@@ -303,6 +303,7 @@ func (h *Hub) quickMatchAttempt(searcher *state.User) {
 	}
 
 	h.state.AddRoom(room)
+	h.noteRoomActivity(room)
 	h.logRoomCreated(room, "Quick match")
 
 	// Send ROOM_JOIN_OK to both so their UIs switch into the in-room view.

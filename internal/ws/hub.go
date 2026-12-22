@@ -93,8 +93,16 @@ type Hub struct {
 	// Tells Run to set its ruleset timer again after a reload (rulesets.go).
 	rulesetsKick chan struct{}
 
-	// The wall clock, for when rulesets are offered; tests set their own.
+	// The wall clock, for when rulesets are offered and rooms sit idle;
+	// tests set their own.
 	now func() time.Time
+
+	// Idle rooms and matches (idle.go): every room's idle clocks, Run's cue
+	// to check them again after a reload, and how long the idle rules'
+	// minute is (time.Minute; tests make it shorter).
+	idle       *idleTracker
+	idleKick   chan struct{}
+	idleMinute time.Duration
 }
 
 // SetModLog turns on the moderators' log. Call before Run.
@@ -125,10 +133,14 @@ func NewHub(s *state.State, udpPublicAddr string, iceConfig protocol.ICEConfigur
 		blockedLog:    newBlockedChatLog(),
 		rulesetsKick:  make(chan struct{}, 1),
 		now:           time.Now,
+		idle:          newIdleTracker(),
+		idleKick:      make(chan struct{}, 1),
+		idleMinute:    time.Minute,
 	}
 	h.broadcasts = newBroadcastManager(h)
 	// Players hear at once when a reload changes a lobby switch.
 	settings.OnChange(h.settingsChanged)
+	settings.OnChange(h.idleChanged)
 	h.warnFilteredRulesets(h.cfg())
 	return h
 }
@@ -160,10 +172,17 @@ func (h *Hub) Run(ctx context.Context) {
 	rulesets := time.NewTimer(time.Hour)
 	defer rulesets.Stop()
 	offered := h.armRulesets(rulesets)
+	// The next idle warning or close (idle.go).
+	idle := time.NewTimer(h.idleWait(time.Time{}))
+	defer idle.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.idleKick:
+			idle.Reset(h.idleWait(h.sweepIdle()))
+		case <-idle.C:
+			idle.Reset(h.idleWait(h.sweepIdle()))
 		case <-h.rulesetsKick:
 			offered = h.armRulesets(rulesets)
 		case <-rulesets.C:
@@ -430,6 +449,7 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		NoPrivateMessages: req.NoPrivateMessages,
 		PingCheck:         req.PingCheck,
 		ChallengeLog:      req.ChallengeLog,
+		InputActivity:     req.InputActivity,
 		JoinedAt:          time.Now(),
 		LastSeen:          time.Now(),
 		Send:              c.send,
@@ -464,6 +484,7 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		ChallengeLog:      true,
 		ViewerList:        true,
 		GameRulesets:      true,
+		IdleClose:         true,
 	}
 	// With the lobby switches: joinLimits, spectatorChat, and GAME_RULESETS
 	// after it.
@@ -532,6 +553,10 @@ func (h *Hub) dispatch(c *Client, env protocol.Envelope) {
 		h.handleMatchPunchFailed(c, env)
 	case protocol.TypeMatchFinished:
 		h.handleMatchFinished(c, env)
+	case protocol.TypeMatchActivity:
+		h.handleMatchActivity(c, env)
+	case protocol.TypeRoomStillHere:
+		h.handleRoomStillHere(c, env)
 	case protocol.TypeQuickMatchJoin:
 		h.handleQuickMatchJoin(c, env)
 	case protocol.TypeQuickMatchCancel:
@@ -876,6 +901,7 @@ func (h *Hub) handleChatSend(c *Client, env protocol.Envelope) {
 		}
 		h.broadcastToRoom(room, protocol.TypeChatMsg, payload)
 		h.logChat(c, req, payload.Message, modlog.Delivered)
+		h.noteRoomActivity(room)
 	case channelSpectate:
 		// A live replay's viewers, and the players of the match it shows.
 		if matchID, roomID, ok := h.broadcasts.spectatorChat(c, req.MatchID, payload); ok {
