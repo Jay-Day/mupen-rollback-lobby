@@ -294,6 +294,11 @@ func (h *Hub) handleMatchAdmitSignal(c *Client, env protocol.Envelope) {
 	if !isBlob && (sig.Data != "" || sig.Count != 0) {
 		return
 	}
+	// A port swap has nobody to boot: it only stops the players at a cut and
+	// moves them on.
+	if admit.Reseat && (isBlob || sig.Step == protocol.AdmitStepReady) {
+		return
+	}
 
 	switch sig.Step {
 	case protocol.AdmitStepManifest, protocol.AdmitStepState:
@@ -324,7 +329,9 @@ func (h *Hub) handleMatchAdmitSignal(c *Client, env protocol.Envelope) {
 			sendEnvelopeTo(room.Host, protocol.TypeMatchAdmitSignal, sig)
 		}
 	case protocol.AdmitStepGo:
-		if isHost {
+		if isHost && admit.Reseat {
+			h.commitReseat(room, match, admit, sig)
+		} else if isHost {
 			h.commitAdmission(room, match, admit, sig)
 		}
 	case protocol.AdmitStepAbort:
@@ -400,6 +407,11 @@ func (h *Hub) abortAdmission(room *state.Room, match *state.Match, admitID uint6
 	}
 	if admit.Joiner != nil && admit.Joiner.ID != exceptUserID {
 		sendEnvelopeTo(admit.Joiner, protocol.TypeMatchAdmitSignal, sig)
+	}
+	if admit.Reseat {
+		slog.Info("port swap aborted", "match", match.ID, "admit", admit.ID,
+			"a", admit.SlotA, "b", admit.SlotB, "reason", sig.Reason, "by", exceptUserID)
+		return
 	}
 	joinerName := ""
 	if admit.Joiner != nil {

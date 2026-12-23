@@ -52,6 +52,10 @@ const (
 	// MATCH_ADMIT_SIGNAL that the server checks and routes (see latejoin.go).
 	TypeMatchAdmit       = "MATCH_ADMIT"
 	TypeMatchAdmitSignal = "MATCH_ADMIT_SIGNAL"
+	// Port swap: the host exchanges the controller ports of two seats in the
+	// running match. MATCH_RESEAT starts it; it runs as a hand-off without a
+	// joiner, its steps travelling as MATCH_ADMIT_SIGNAL (see reseat.go).
+	TypeMatchReseat = "MATCH_RESEAT"
 
 	// Spectating: one player streams the match's .krec up via BROADCAST_*; other
 	// users pull it back down via SPECTATE_*. krec bytes ride as base64 strings
@@ -142,6 +146,10 @@ const (
 	// players and the joiner; MATCH_ADMIT_FAIL answers a refused MATCH_ADMIT.
 	TypeMatchAdmitBegin = "MATCH_ADMIT_BEGIN"
 	TypeMatchAdmitFail  = "MATCH_ADMIT_FAIL"
+	// Port swap (server → client). MATCH_RESEAT_BEGIN goes to the match's
+	// players; MATCH_RESEAT_FAIL answers a refused MATCH_RESEAT.
+	TypeMatchReseatBegin = "MATCH_RESEAT_BEGIN"
+	TypeMatchReseatFail  = "MATCH_RESEAT_FAIL"
 
 	// Spectating (server → spectator).
 	TypeSpectateBegin = "SPECTATE_BEGIN" // ack: stream is starting; history follows
@@ -218,6 +226,9 @@ const (
 	ReasonAdmitBusy           = "admit_busy"
 	ReasonNotWaiting          = "not_waiting"
 	ReasonJoinerLeft          = "joiner_left"
+	// Port swap refusals.
+	ReasonReseatUnsupported = "reseat_unsupported" // someone in the match can't swap ports mid-game
+	ReasonInvalidSlots      = "invalid_slots"      // outside the match's ports, or nobody playing in either
 	// Local player refusals.
 	ReasonNotEnoughSeats  = "not_enough_seats"  // fewer free seats than players on this PC
 	ReasonNeedsUpdate     = "needs_update"      // this client can't share a room with local players
@@ -303,6 +314,9 @@ type HelloRequest struct {
 	// Advertises support for joining a running match (MATCH_ADMIT_*). A match
 	// only sizes itself for late joiners when every seated player sets it.
 	LateJoin bool `json:"lateJoin,omitempty"`
+	// Advertises support for swapping ports in a running match
+	// (MATCH_RESEAT_*). The host may only do so when every player sets it.
+	Reseat bool `json:"reseat,omitempty"`
 	// Advertises support for local players: the client routes by each seat's
 	// PeerID. A room never mixes clients that don't with a PC holding several
 	// players, since they'd open a connection per seat.
@@ -974,6 +988,10 @@ type RoomStatePayload struct {
 	// it was sized for every seat (MatchBeginPayload.Seats) and the host may
 	// add waiting members with MATCH_ADMIT.
 	LateJoin bool `json:"lateJoin,omitempty"`
+	// Reseat is set while the host may swap ports in the running match
+	// (MATCH_RESEAT): every player's client can. One running late join or
+	// swap still refuses another with admit_busy.
+	Reseat bool `json:"reseat,omitempty"`
 	// CanStartAlone tells the host ROOM_START works with nobody else seated.
 	// Older servers refuse it, so clients need this to offer the option.
 	CanStartAlone bool `json:"canStartAlone,omitempty"`
@@ -1162,6 +1180,36 @@ type MatchAdmitBeginPayload struct {
 	// Joiners is every player the hand-off adds, Joiner first: a PC joins with
 	// all of its local players.
 	Joiners []MatchPeer `json:"joiners,omitempty"`
+}
+
+// MatchReseatRequest is the host asking to exchange the controller ports of
+// two seats in the running match. Either may be empty, or held by a member
+// outside the match, as long as someone playing in the match moves.
+type MatchReseatRequest struct {
+	MatchID uint64 `json:"matchId"`
+	SlotA   int    `json:"slotA"`
+	SlotB   int    `json:"slotB"`
+}
+
+type MatchReseatFailPayload struct {
+	MatchID uint64 `json:"matchId"`
+	Reason  string `json:"reason"`
+}
+
+// MatchReseatBeginPayload starts a port swap. Peers is the match's roster on
+// the ports it has after the swap; Epoch numbers the rollback session the
+// clients switch to, as for a late join. Seats is the port count every client
+// emulates, which a swap never changes. The steps that follow are cut,
+// cut_ready, go and abort (AdmitStep*), with AdmitID naming the swap.
+type MatchReseatBeginPayload struct {
+	MatchID uint64      `json:"matchId"`
+	AdmitID uint64      `json:"admitId"`
+	Epoch   int         `json:"epoch"`
+	Seats   int         `json:"seats"`
+	HostID  uint64      `json:"hostId"`
+	SlotA   int         `json:"slotA"`
+	SlotB   int         `json:"slotB"`
+	Peers   []MatchPeer `json:"peers"`
 }
 
 // Late join hand-off steps, in order. Each names who may send it and who
