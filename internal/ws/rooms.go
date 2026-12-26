@@ -1133,10 +1133,14 @@ func (h *Hub) startMatchInRoom(room *state.Room, initiator string) {
 	}
 
 	peers := make([]protocol.MatchPeer, 0, len(room.Players))
+	match.Ports = match.Seats
 	for _, seat := range room.Players {
 		if seat.User == nil {
 			continue
 		}
+		// Clients emulate up to the highest occupied seat when the match
+		// isn't sized for late joiners.
+		match.Ports = max(match.Ports, seat.Slot)
 		match.Players = append(match.Players, seat.User)
 		seat.User.CurrentMatch = match
 		seat.User.SetState(state.UserStatePlaying)
@@ -1525,7 +1529,7 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 		if r.Host != nil {
 			hostName = r.Host.Username
 		}
-		matchID, broadcasting, viewerCount := h.broadcasts.roomBroadcast(id)
+		matchID, broadcasting, viewerIDs := h.broadcasts.roomBroadcastViewers(id)
 		maxPing, wiredOnly := r.JoinLimits()
 		payload.Rooms = append(payload.Rooms, protocol.RoomSummary{
 			ID:       id,
@@ -1545,7 +1549,8 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 			StartedAt:         r.StartedAtUnixMs(),
 			Broadcasting:      broadcasting,
 			MatchID:           matchID,
-			ViewerCount:       viewerCount,
+			ViewerCount:       len(viewerIDs),
+			ViewerIDs:         viewerIDs,
 			LateJoin:          players < max && !r.Private && roomAcceptsLateJoin(r),
 			Private:           r.Private,
 			MaxPing:           maxPing,
@@ -1596,6 +1601,7 @@ func roomStatePayload(r *state.Room) protocol.RoomStatePayload {
 		LiveReplayEnabled: r.LiveReplayEnabled,
 		InGameSettings:    true,
 		LateJoin:          roomAcceptsLateJoin(r),
+		Reseat:            roomAcceptsReseat(r),
 		CanStartAlone:     roomCanStartAlone(r),
 		Private:           r.Private,
 		Resizable:         roomResizable(r),

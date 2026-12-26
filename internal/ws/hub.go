@@ -398,6 +398,7 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		Anonymous:     req.Anonymous,
 		ICESupported:  req.ICESupported,
 		LateJoin:      req.LateJoin,
+		Reseat:        req.Reseat,
 		LocalPlayers:  req.LocalPlayers,
 		Social:        req.Social,
 		SpectatorChat: req.SpectatorChat,
@@ -444,6 +445,7 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		ChallengeLog:      true,
 		PingReports:       true,
 		LastMileProbes:    cfg.LastMileProbes,
+		ViewerList:        true,
 	}
 	c.sendEnvelope(protocol.TypeHelloOK, env.ID, resp)
 	if req.PingTable {
@@ -537,6 +539,8 @@ func (h *Hub) dispatch(c *Client, env protocol.Envelope) {
 		h.handleMatchAdmit(c, env)
 	case protocol.TypeMatchAdmitSignal:
 		h.handleMatchAdmitSignal(c, env)
+	case protocol.TypeMatchReseat:
+		h.handleMatchReseat(c, env)
 	case protocol.TypeICESignal:
 		h.handleICESignal(c, env)
 	case protocol.TypeBroadcastBegin:

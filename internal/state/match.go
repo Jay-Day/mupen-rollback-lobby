@@ -25,10 +25,14 @@ type Match struct {
 	// Seats is the controller port count every client emulates (0: sized by
 	// the highest occupied seat, so nobody can join mid-match).
 	Seats int
+	// Ports is the controller port count every client emulates either way:
+	// Seats, or the highest seat occupied when the match began. A port swap
+	// stays within it.
+	Ports int
 	// Epoch counts the rollback sessions this match has run; each late join
-	// moves every client to a new one.
+	// and port swap moves every client to a new one.
 	Epoch int
-	// Admit is the late join hand-off in progress, if any.
+	// Admit is the late join or port swap hand-off in progress, if any.
 	Admit *Admission
 
 	// liveReplay is set once the match's live replay has started. A match
@@ -50,12 +54,17 @@ func (m *Match) MarkLiveReplayStarted() {
 	m.mu.Unlock()
 }
 
-// Admission is a late join hand-off: the host adding Joiner to the match.
+// Admission is a late join hand-off: the host adding Joiner to the match. A
+// port swap runs as one too, with no Joiner: Reseat is set and SlotA and SlotB
+// are the ports it exchanges.
 type Admission struct {
 	ID        uint64
 	Joiner    *User
 	Slot      int
 	StartedAt time.Time
+	Reseat    bool
+	SlotA     int
+	SlotB     int
 	// Relayed counts the base64 bytes of each chunked step (the settings, the
 	// game state) passed on to the joiner so far.
 	Relayed map[string]int
@@ -72,6 +81,26 @@ func (m *Match) BeginAdmission(id uint64, joiner *User, slot int) (*Admission, i
 	m.Epoch++
 	m.Admit = &Admission{ID: id, Joiner: joiner, Slot: slot, StartedAt: time.Now()}
 	return m.Admit, m.Epoch, true
+}
+
+// BeginReseat starts a port swap of slotA and slotB unless a hand-off is
+// already running, and returns it along with the epoch the clients switch to.
+func (m *Match) BeginReseat(id uint64, slotA, slotB int) (*Admission, int, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Admit != nil {
+		return nil, 0, false
+	}
+	m.Epoch++
+	m.Admit = &Admission{ID: id, StartedAt: time.Now(), Reseat: true, SlotA: slotA, SlotB: slotB}
+	return m.Admit, m.Epoch, true
+}
+
+// AdmissionRunning reports whether a hand-off is in progress.
+func (m *Match) AdmissionRunning() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.Admit != nil
 }
 
 // CurrentAdmission returns the running hand-off, or nil.

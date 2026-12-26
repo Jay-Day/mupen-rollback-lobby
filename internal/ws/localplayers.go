@@ -110,6 +110,7 @@ func (h *Hub) handleLocalPlayerAdd(c *Client, env protocol.Envelope) {
 		Connection:     owner.Connection,
 		ICESupported:   owner.ICESupported,
 		LateJoin:       owner.LateJoin,
+		Reseat:         owner.Reseat,
 		LocalPlayers:   owner.LocalPlayers,
 		Social:         owner.Social,
 		SpectatorChat:  owner.SpectatorChat,
