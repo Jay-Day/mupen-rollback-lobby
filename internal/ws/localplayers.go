@@ -120,6 +120,7 @@ func (h *Hub) handleLocalPlayerAdd(c *Client, env protocol.Envelope) {
 		PingCheck:      owner.PingCheck,
 		ChallengeLog:   owner.ChallengeLog,
 		PingToServer:   owner.PingToServer,
+		LastMile:       owner.GetLastMile(),
 		JoinedAt:       time.Now(),
 		LastSeen:       time.Now(),
 	}

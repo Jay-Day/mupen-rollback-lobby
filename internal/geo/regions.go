@@ -5,11 +5,15 @@
 // Privacy: the underlying lookup uses an embedded country-level database
 // (phuslu/iploc). We deliberately do NOT use a city-level database — the
 // most precise thing other clients ever see is the country flag; nothing
-// below country level is looked up or stored.
+// below country level is looked up or stored. Operator overrides (lobby.json
+// geoOverrides) pin whole networks to a country, so they are country-level
+// too.
 package geo
 
 import (
+	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 
 	"github.com/phuslu/iploc"
@@ -125,6 +129,10 @@ func RegionFromIP(ipStr string) string {
 	return regionForCountry(CountryFromIP(ipStr))
 }
 
+// RegionForCountry buckets an upper-case country code (as CountryFromIP
+// returns it) into a region, RegionUnknown when the table doesn't list it.
+func RegionForCountry(cc string) string { return regionForCountry(cc) }
+
 // regionForCountry buckets an upper-case country code, "" when unknown.
 func regionForCountry(cc string) string {
 	if region, ok := countryToRegion[cc]; ok {
@@ -160,14 +168,82 @@ func RefineNorthAmerica(region string, tzOffsetSeconds int) string {
 // (upper-case), or "" when the IP is empty, invalid, private, or unknown.
 // Clients render this as a flag next to the player's name.
 func CountryFromIP(ipStr string) string {
+	return CountryFromIPWith(ipStr, nil)
+}
+
+// CountryFromIPWith is CountryFromIP with operator overrides consulted first:
+// an address inside one of them gets that override's country, whatever the
+// database says (private and loopback addresses included, which helps a
+// local test rig).
+func CountryFromIPWith(ipStr string, overrides Overrides) string {
 	if ipStr == "" {
 		return ""
+	}
+	if cc, ok := overrides.Lookup(ipStr); ok {
+		return cc
 	}
 	ip := net.ParseIP(ipStr)
 	if ip == nil || !isPublicUnicast(ip) {
 		return ""
 	}
 	return countryCode(iploc.Country(ip))
+}
+
+// Override pins the addresses of one network to a country, for networks the
+// database places wrongly. Country-level only, like the database.
+type Override struct {
+	Prefix  netip.Prefix
+	Country string // upper-case ISO 3166-1 alpha-2
+}
+
+// Overrides is a list of Override; the most specific network holding an
+// address wins, and the first listed among equally specific ones.
+type Overrides []Override
+
+// ParseOverride checks one override: cidr is an IPv4 or IPv6 network such
+// as "203.0.113.0/24" (host bits are ignored), country a two-letter code in
+// either case. ZZ, the database's "no country", is refused.
+func ParseOverride(cidr, country string) (Override, error) {
+	p, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+	if err != nil {
+		return Override{}, fmt.Errorf("cidr %q is not a network like 203.0.113.0/24", cidr)
+	}
+	if p.Addr().Is4In6() {
+		// ::ffff:a.b.c.d/n names IPv4 addresses; keep it in IPv4 form so it
+		// matches them.
+		bits := p.Bits() - 96
+		if bits < 0 {
+			return Override{}, fmt.Errorf("cidr %q is wider than the IPv4 space it maps", cidr)
+		}
+		p = netip.PrefixFrom(p.Addr().Unmap(), bits)
+	}
+	cc := strings.ToUpper(strings.TrimSpace(country))
+	if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' || cc == "ZZ" {
+		return Override{}, fmt.Errorf("country %q is not a two-letter country code", country)
+	}
+	return Override{Prefix: p.Masked(), Country: cc}, nil
+}
+
+// Lookup returns the country of the most specific override holding ipStr.
+func (o Overrides) Lookup(ipStr string) (string, bool) {
+	if len(o) == 0 {
+		return "", false
+	}
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return "", false
+	}
+	addr = addr.Unmap().WithZone("")
+	best := -1
+	for i, ov := range o {
+		if ov.Prefix.Contains(addr) && (best < 0 || ov.Prefix.Bits() > o[best].Prefix.Bits()) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return "", false
+	}
+	return o[best].Country, true
 }
 
 // countryCode is the lookup's answer as a country code, "" when it has none.

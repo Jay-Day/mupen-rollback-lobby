@@ -255,6 +255,18 @@ func (m *pingCheckManager) route(from, to *state.User, target uint64) (stamp uin
 	return g.sides[mine].alias, true
 }
 
+// linked reports whether the PCs a and b hold a grant together. It changes
+// nothing, and counts no signal.
+func (m *pingCheckManager) linked(a, b *state.User) bool {
+	if a == b {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g := m.grants[pingPairKey(a, b)]
+	return g != nil && g.side(a) >= 0 && g.side(b) >= 0
+}
+
 // sendPingCheckEnds tells each PC its ping check with a peer is over.
 func sendPingCheckEnds(ends []pingCheckEnd) {
 	for _, end := range ends {

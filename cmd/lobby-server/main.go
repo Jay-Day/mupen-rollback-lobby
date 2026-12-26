@@ -18,6 +18,7 @@ import (
 	"github.com/jay-day/rmgk-lobby/internal/ipblock"
 	"github.com/jay-day/rmgk-lobby/internal/moderation"
 	"github.com/jay-day/rmgk-lobby/internal/modlog"
+	"github.com/jay-day/rmgk-lobby/internal/pingstats"
 	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/ratelimit"
 	"github.com/jay-day/rmgk-lobby/internal/state"
@@ -28,6 +29,10 @@ import (
 // How often the server checks its config files (lobby.json, admins.json and
 // the blocklist override) for edits.
 const configPollInterval = 2 * time.Second
+
+// How often the learned ping table's samples are written to their file, when
+// they changed. They are written once more at shutdown.
+const pingStatsSaveInterval = 5 * time.Minute
 
 func main() {
 	var (
@@ -41,6 +46,8 @@ func main() {
 		turnPort      = flag.Int("turn-port", 3478, "Optional TURN port")
 		turnUsername  = flag.String("turn-username", "", "Optional TURN username")
 		turnPassword  = flag.String("turn-password", "", "Optional TURN password")
+		pingStatsPath = flag.String("ping-stats-path", "pingstats.json",
+			"File for the learned ping table's samples; unset, pingstats.json beside the ban list. Empty keeps them in memory only")
 	)
 	flag.Parse()
 
@@ -140,6 +147,22 @@ func main() {
 	hub.SetModLog(modLog)
 	slog.Info("rate limit report loaded", "path", ratePath, "records", hub.LoadRateLimits())
 
+	// The learned ping table's samples (see README "Learned ping table"):
+	// pingstats.json beside the ban list unless --ping-stats-path says
+	// otherwise. The file holds no addresses and no names.
+	statsPath := *pingStatsPath
+	if !flagSet("ping-stats-path") {
+		statsPath = filepath.Join(filepath.Dir(banPath), "pingstats.json")
+	}
+	pingStats, err := pingstats.Open(statsPath)
+	if err != nil {
+		slog.Error("ping stats unreadable; starting them empty and not saving them", "path", statsPath, "err", err)
+		pingStats = pingstats.New()
+	}
+	hub.SetPingStats(pingStats)
+	statCells, statSamples := pingStats.Counts()
+	slog.Info("ping stats loaded", "path", pingStats.Path(), "cells", statCells, "samples", statSamples)
+
 	udpListenAddr, err := net.ResolveUDPAddr("udp", *udpAddr)
 	if err != nil {
 		slog.Error("failed to resolve UDP address", "err", err)
@@ -167,6 +190,7 @@ func main() {
 	go gate.Janitor(rootCtx)
 	go hub.Run(rootCtx)
 	go hub.RunRateLimits(rootCtx)
+	go pingStats.Run(rootCtx, pingStatsSaveInterval)
 
 	go config.WatchFile(rootCtx, configPath, configPollInterval, settings.Reload)
 	go config.WatchFile(rootCtx, adminsPath, configPollInterval, func() {
@@ -244,6 +268,20 @@ func main() {
 	if err := modLog.Close(); err != nil {
 		slog.Warn("moderator log close error", "err", err)
 	}
+	if err := pingStats.Save(); err != nil {
+		slog.Warn("ping stats not saved", "path", pingStats.Path(), "err", err)
+	}
+}
+
+// flagSet reports whether the command line set the named flag.
+func flagSet(name string) bool {
+	set := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
 }
 
 // loadBlocklist returns the override blocklist at path, or the embedded one

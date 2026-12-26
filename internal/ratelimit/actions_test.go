@@ -75,6 +75,7 @@ func TestActionDefaultLimitsPerKind(t *testing.T) {
 		ActionSpectate:    {10, time.Minute},
 		ActionRoomUpdate:  {40, 10 * time.Second},
 		ActionLobbyUpdate: {30, time.Minute},
+		ActionPingReport:  {30, time.Minute},
 	}
 	if got := DefaultActionLimits().Rates; !reflect.DeepEqual(got, want) {
 		t.Fatalf("default rates = %v, want %v", got, want)

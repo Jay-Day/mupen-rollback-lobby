@@ -92,6 +92,9 @@ const (
 	// checks the joiner could join, then lets the two PCs exchange probe
 	// ICE_SIGNALs for a while (see PingCheckRequest).
 	TypePingCheckRequest = "PING_CHECK_REQUEST"
+	// A ping this PC measured to another PC, for the learned ping table (see
+	// PingReportRequest). Only sent to a server whose HELLO_OK said pingReports.
+	TypePingReport = "PING_REPORT"
 	// Idle rooms and matches. MATCH_ACTIVITY: a controller on this PC had real
 	// input in the running match since the last report (never the input
 	// itself). ROOM_STILL_HERE: a member's answer to a room's IDLE_WARNING,
@@ -182,6 +185,10 @@ const (
 	TypePingCheckIncoming = "PING_CHECK_INCOMING"
 	TypePingCheckEnd      = "PING_CHECK_END"
 
+	// The learned ping table: typical pings between places, from the pings
+	// players measured. Sent once, at login, after HELLO_OK and GAME_RULESETS
+	// and before PRESENCE_FULL, to a client whose HELLO asked with pingTable.
+	TypePingTable = "PING_TABLE"
 	// Which join limits hosts may set changed (lobby.json): a
 	// JoinLimitsAllowedPayload, to everyone logged in. HELLO_OK's joinLimits
 	// says it at login.
@@ -354,6 +361,8 @@ type HelloRequest struct {
 	// Advertises that this client keeps a log of challenges, so it hears through
 	// CHALLENGE_MISSED of the ones refused while its players were in a match.
 	ChallengeLog bool `json:"challengeLog,omitempty"`
+	// Asks for the learned ping table: PING_TABLE follows HELLO_OK.
+	PingTable bool `json:"pingTable,omitempty"`
 	// Advertises that this client reports controller input in its matches
 	// (MATCH_ACTIVITY) and shows IDLE_WARNING. A match is only closed for
 	// lack of input when every PC playing it sets this.
@@ -362,6 +371,10 @@ type HelloRequest struct {
 
 type HeartbeatRequest struct {
 	PingToServer uint16 `json:"pingToServer,omitempty"`
+	// The client's own access latency in ms: the shortest recent round trip
+	// to the nearest of HELLO_OK's LastMileProbes. Zero (or absent) keeps the
+	// last one reported.
+	LastMile uint16 `json:"lastMile,omitempty"`
 	// True while the client has seen no keyboard/mouse input for a while.
 	// The server flips idle/browsing users to the "away" presence state on it;
 	// users who are seated, searching, or playing keep their real state.
@@ -694,6 +707,15 @@ type PingCheckRequest struct {
 	Password string `json:"password,omitempty"`
 }
 
+// PingReportRequest is a round trip this PC measured to PeerUserID's PC (a
+// ping check sample, or ICE up in a room or match), in ms, 1-2000. The
+// server files it only while the two PCs share a room or a ping check grant,
+// and drops anything else silently.
+type PingReportRequest struct {
+	PeerUserID uint64 `json:"peerUserId"`
+	RTTMs      int    `json:"rttMs"`
+}
+
 // QuickMatchJoinRequest scopes a quick-match search to a specific ROM. The
 // matchmaker pairs only searchers whose Rom.MD5 agree; Rom.Name is carried so
 // the auto-created room can be resolved by name on both clients.
@@ -773,6 +795,12 @@ type HelloOKResponse struct {
 	PingCheck bool `json:"pingCheck,omitempty"`
 	// ChallengeLog tells the client CHALLENGE_MISSED is sent here.
 	ChallengeLog bool `json:"challengeLog,omitempty"`
+	// PingReports tells the client PING_REPORT is taken here.
+	PingReports bool `json:"pingReports,omitempty"`
+	// LastMileProbes are STUN endpoints ("host:port") to time for the client's
+	// own access latency, reported as HEARTBEAT's LastMile. Omitted when the
+	// lobby has none configured.
+	LastMileProbes []string `json:"lastMileProbes,omitempty"`
 	// ViewerList tells the client ROOM_LIST and BROADCAST_VIEWER_COUNT name a
 	// live replay's viewers (viewerIds) here: absent there means nobody.
 	ViewerList bool `json:"viewerList,omitempty"`
@@ -786,6 +814,25 @@ type HelloOKResponse struct {
 	// IdleClose tells the client this lobby closes idle rooms and matches,
 	// with IDLE_WARNING first, and takes MATCH_ACTIVITY and ROOM_STILL_HERE.
 	IdleClose bool `json:"idleClose,omitempty"`
+}
+
+// PingTablePayload is the learned ping table.
+type PingTablePayload struct {
+	Cells []PingTableCell `json:"cells"`
+}
+
+// PingTableCell is the typical ping between two places. A and B are places
+// as clients compute them from presence: the country code, or for US, CA and
+// MX the country and region ("US:us-east"). A <= B; equal for two PCs in the
+// same place. Ms is the typical round trip, from N samples: the median of the
+// PC pairs' own medians. BackboneMs, when known, is the same for the round
+// trips less both PCs' last miles.
+type PingTableCell struct {
+	A          string `json:"a"`
+	B          string `json:"b"`
+	Ms         int    `json:"ms"`
+	BackboneMs *int   `json:"backboneMs,omitempty"`
+	N          int    `json:"n"`
 }
 
 type LocalPlayerAddedPayload struct {
@@ -865,6 +912,7 @@ type PresenceUser struct {
 	Anonymous       bool   `json:"anonymous,omitempty"` // location withheld at the user's request
 	Connection      string `json:"connection,omitempty"`
 	PingToServer    uint16 `json:"pingToServer"`
+	LastMile        uint16 `json:"lastMile,omitempty"` // the PC's own access latency in ms (HEARTBEAT); omitted until known
 	CurrentRoomID   uint64 `json:"currentRoomId,omitempty"`
 	CurrentRoomName string `json:"currentRoomName,omitempty"`
 	SearchingRom    string `json:"searchingRom,omitempty"` // ROM name while state == searching
