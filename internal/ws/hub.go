@@ -490,6 +490,8 @@ func (h *Hub) dispatch(c *Client, env protocol.Envelope) {
 		h.handleRoomUpdateJoinLimits(c, env)
 	case protocol.TypeRoomUpdateMaxPlayers:
 		h.handleRoomUpdateMaxPlayers(c, env)
+	case protocol.TypeRoomUpdateName:
+		h.handleRoomUpdateName(c, env)
 	case protocol.TypeRoomSwapSlots:
 		h.handleRoomSwapSlots(c, env)
 	case protocol.TypePingProbeRequest:
@@ -896,7 +898,7 @@ func (h *Hub) logChatIn(c *Client, req protocol.ChatSendRequest, text, blocked s
 	}
 	if roomID != 0 {
 		if room := h.state.GetRoom(roomID); room != nil {
-			m.RoomName = room.Name
+			m.RoomName = room.GetName()
 		}
 	}
 	if blocked != modlog.Delivered {
@@ -952,7 +954,7 @@ func (h *Hub) presenceUserFromState(u *state.User) protocol.PresenceUser {
 	}
 	if u.CurrentRoom != nil {
 		pu.CurrentRoomID = u.CurrentRoom.ID
-		pu.CurrentRoomName = u.CurrentRoom.Name
+		pu.CurrentRoomName = u.CurrentRoom.GetName()
 	}
 	// Surface the ROM a searching user is queued for, so peers can show it.
 	if u.GetState() == state.UserStateSearching {

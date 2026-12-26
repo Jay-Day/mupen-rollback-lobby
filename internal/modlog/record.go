@@ -86,6 +86,7 @@ const (
 	EventRoomJoined   = "room_joined"
 	EventRoomLeft     = "room_left"
 	EventRoomKick     = "room_kick"
+	EventRoomRenamed  = "room_renamed"
 	EventRoomClosed   = "room_closed"
 	EventGameStarted  = "game_started"
 	EventGameEnded    = "game_ended"

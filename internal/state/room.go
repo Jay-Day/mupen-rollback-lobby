@@ -30,7 +30,7 @@ type Room struct {
 	mu sync.RWMutex
 
 	ID   uint64
-	Name string
+	Name string // the host can change it: read it with GetName once the room is listed
 	Host *User
 
 	RomName   string
@@ -211,6 +211,26 @@ func (r *Room) SetRollbackSettings(delay, prediction, pacing int, delayAuto, pre
 	r.Pacing = pacing
 	r.DelayAuto = delayAuto
 	r.PredictionAuto = predictionAuto
+}
+
+// GetName returns the room's name, which SetName may be changing on another
+// connection's goroutine.
+func (r *Room) GetName() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.Name
+}
+
+// SetName renames the room and reports whether the name changed. The caller
+// is responsible for host checks and for cleaning the name.
+func (r *Room) SetName(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Name == name {
+		return false
+	}
+	r.Name = name
+	return true
 }
 
 // SetLiveReplayEnabled updates the host's room-wide streaming choice and
