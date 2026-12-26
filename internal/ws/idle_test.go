@@ -12,6 +12,9 @@ import (
 	"github.com/jay-day/rmgk-lobby/internal/state"
 )
 
+// idleOn turns on the two rules most tests are about. They're off by default.
+const idleOn = `{"matchIdleMinutes": 20, "roomIdleMinutes": 120}`
+
 // idleRig gives f a hub reading lobby.json cfg, on a clock the test moves
 // with the function it returns. Call it before anyone joins.
 func (f *lateJoinFixture) idleRig(cfg string) (advance func(time.Duration), reload func(string)) {
@@ -147,7 +150,7 @@ func (f *lateJoinFixture) matchActivity(name string, matchID uint64) {
 
 func TestIdleMatchClosesWithoutInput(t *testing.T) {
 	f := newLateJoinFixture(t, 2)
-	advance, _ := f.idleRig(`{}`) // matchIdleMinutes 20, idleWarningSeconds 120
+	advance, _ := f.idleRig(idleOn) // matchIdleMinutes 20, idleWarningSeconds 120
 	f.reporter("host")
 	f.reporter("guest")
 	match := f.startMatch(2, "host", "guest")
@@ -194,7 +197,7 @@ func TestIdleMatchClosesWithoutInput(t *testing.T) {
 
 func TestIdleRoomClosesWithNothingDone(t *testing.T) {
 	f := newLateJoinFixture(t, 3)
-	advance, _ := f.idleRig(`{}`) // roomIdleMinutes 120
+	advance, _ := f.idleRig(idleOn) // roomIdleMinutes 120
 	f.reporter("host")
 	f.reporter("guest")
 	f.nonReporter("old")
@@ -267,7 +270,7 @@ func TestIdleRoomClosesWithNothingDone(t *testing.T) {
 
 func TestIdleRoomCountsWhatPeopleDo(t *testing.T) {
 	f := newLateJoinFixture(t, 3)
-	advance, _ := f.idleRig(`{}`)
+	advance, _ := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	f.reporter("late")
@@ -374,7 +377,7 @@ func TestIdleMatchWithAnOldClientGoesByLengthOnly(t *testing.T) {
 
 func TestIdleMatchFollowsWhoPlaysIt(t *testing.T) {
 	f := newLateJoinFixture(t, 3)
-	advance, _ := f.idleRig(`{}`)
+	advance, _ := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	old := f.nonReporter("old")
@@ -420,7 +423,7 @@ func TestIdleMatchFollowsWhoPlaysIt(t *testing.T) {
 
 func TestIdleIgnoresInputFromOutsideTheMatch(t *testing.T) {
 	f := newLateJoinFixture(t, 3)
-	advance, _ := f.idleRig(`{}`)
+	advance, _ := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	f.reporter("waiting")
@@ -457,7 +460,7 @@ func TestIdleIgnoresInputFromOutsideTheMatch(t *testing.T) {
 
 func TestIdleMatchActivityFloodCountsOncePerSecond(t *testing.T) {
 	f := newLateJoinFixture(t, 2)
-	advance, _ := f.idleRig(`{}`)
+	advance, _ := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	match := f.startMatch(2, "host", "guest")
@@ -493,7 +496,7 @@ func TestIdleMatchActivityFloodCountsOncePerSecond(t *testing.T) {
 
 func TestIdleCloseCleansUpLikeTheHostLeaving(t *testing.T) {
 	f := newLateJoinFixture(t, 2)
-	advance, _ := f.idleRig(`{}`)
+	advance, _ := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	viewer := f.reporter("viewer")
@@ -568,7 +571,7 @@ func TestIdleCloseCleansUpLikeTheHostLeaving(t *testing.T) {
 func TestIdleCloseLosesToInputOrTheMatchEnding(t *testing.T) {
 	// A close sweepIdle decided on, run after the match ended.
 	f := newLateJoinFixture(t, 2)
-	advance, _ := f.idleRig(`{}`)
+	advance, _ := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	f.startMatch(2, "host", "guest")
@@ -588,7 +591,7 @@ func TestIdleCloseLosesToInputOrTheMatchEnding(t *testing.T) {
 
 	// ...after input.
 	g := newLateJoinFixture(t, 2)
-	advance, _ = g.idleRig(`{}`)
+	advance, _ = g.idleRig(idleOn)
 	g.reporter("host")
 	g.reporter("guest")
 	match := g.startMatch(2, "host", "guest")
@@ -603,7 +606,7 @@ func TestIdleCloseLosesToInputOrTheMatchEnding(t *testing.T) {
 
 	// ...after the room started a match.
 	k := newLateJoinFixture(t, 2)
-	advance, _ = k.idleRig(`{}`)
+	advance, _ = k.idleRig(idleOn)
 	k.reporter("host")
 	k.reporter("guest")
 	k.openRoom(2, "host", "guest")
@@ -618,9 +621,96 @@ func TestIdleCloseLosesToInputOrTheMatchEnding(t *testing.T) {
 	}
 }
 
+// Whoever arrives after the warning hears it too, with the time that's left:
+// on joining the room, and again on joining its match.
+func TestIdleWarningReachesWhoeverArrivesAfterIt(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	advance, _ := f.idleRig(`{"matchMaxMinutes": 60}`)
+	f.reporter("host")
+	f.reporter("guest")
+	joiner := f.reporter("joiner")
+	f.nonReporter("old")
+	match := f.startMatch(4, "host", "guest")
+	room := f.room
+	advance(58 * time.Minute)
+	f.h.sweepIdle()
+	f.warnedOnce("host", "guest")
+
+	f.drain("joiner")
+	advance(30 * time.Second)
+	f.send("joiner", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	want := protocol.IdleWarningPayload{Scope: protocol.IdleScopeMatch, RoomID: room.ID, MatchID: match.ID,
+		SecondsLeft: 90, Rule: protocol.IdleRuleMatchMax, LimitMinutes: 60}
+	got := f.idleHeard("joiner")
+	if len(got.warnings) != 1 || got.warnings[0] != want {
+		t.Fatalf("joiner heard %v: %+v, want %+v", got.types, got.warnings, want)
+	}
+	// After ROOM_JOIN_OK: a client ignores a warning about a room it isn't in.
+	if got.types[0] != protocol.TypeRoomJoinOK {
+		t.Fatalf("joiner heard %v", got.types)
+	}
+	f.send("old", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	if got := f.idleHeard("old"); len(got.warnings) != 0 || len(got.chat) != 1 ||
+		!strings.HasSuffix(got.chat[0].Message, "This room closes in about 2 minutes.") {
+		t.Fatalf("old client heard %v: %+v", got.types, got.chat)
+	}
+	f.quiet("host", "guest") // they've been told
+
+	f.send("host", protocol.TypeMatchAdmit, protocol.MatchAdmitRequest{MatchID: match.ID, UserID: joiner.ID})
+	admit := match.CurrentAdmission()
+	if admit == nil {
+		t.Fatal("no late join")
+	}
+	advance(30 * time.Second)
+	f.send("host", protocol.TypeMatchAdmitSignal, protocol.MatchAdmitSignalPayload{
+		MatchID: match.ID, AdmitID: admit.ID, Step: protocol.AdmitStepGo})
+	if joiner.CurrentMatch != match {
+		t.Fatal("the late join didn't commit")
+	}
+	want.SecondsLeft = 60
+	if got := f.warnedOnce("joiner"); got != want {
+		t.Fatalf("on joining the match: %+v, want %+v", got, want)
+	}
+	f.quiet("host", "guest", "old")
+
+	advance(time.Minute)
+	f.h.sweepIdle()
+	f.closedForIdle(room, "host", "guest", "joiner")
+}
+
+// A warning input takes back reaches someone who only joins the room, which
+// isn't input.
+func TestIdleMatchWarningReachesARoomJoiner(t *testing.T) {
+	f := newLateJoinFixture(t, 3)
+	advance, reload := f.idleRig(idleOn)
+	f.reporter("host")
+	f.reporter("guest")
+	f.reporter("joiner")
+	f.reporter("late")
+	match := f.startMatch(4, "host", "guest")
+	advance(18 * time.Minute)
+	f.h.sweepIdle()
+	f.warnedOnce("host", "guest")
+	advance(time.Minute)
+	f.send("joiner", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: f.room.ID})
+	if got := f.warnedOnce("joiner"); got.Rule != protocol.IdleRuleMatchIdle || got.SecondsLeft != 60 {
+		t.Fatalf("warning = %+v", got)
+	}
+	f.matchActivity("host", match.ID)
+	f.clearedOnce(protocol.IdleWarningClearedPayload{Scope: protocol.IdleScopeMatch, RoomID: f.room.ID, MatchID: match.ID},
+		"host", "guest", "joiner")
+
+	// The rule's off, and the check that takes its warning back hasn't come.
+	advance(18 * time.Minute)
+	f.h.sweepIdle()
+	reload(`{}`)
+	f.send("late", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: f.room.ID})
+	f.quiet("late")
+}
+
 func TestIdleCloseDuringALateJoin(t *testing.T) {
 	f := newLateJoinFixture(t, 3)
-	advance, _ := f.idleRig(`{}`)
+	advance, _ := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	joiner := f.reporter("joiner")
@@ -673,7 +763,7 @@ func TestIdleCloseDuringALateJoin(t *testing.T) {
 
 func TestIdleReloadShortensOrTurnsOffARule(t *testing.T) {
 	f := newLateJoinFixture(t, 2)
-	advance, reload := f.idleRig(`{}`)
+	advance, reload := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	match := f.startMatch(2, "host", "guest")
@@ -791,7 +881,7 @@ func TestIdleHelloAndWire(t *testing.T) {
 
 	// The exact bytes of each new message.
 	f := newLateJoinFixture(t, 2)
-	advance, _ := f.idleRig(`{}`)
+	advance, _ := f.idleRig(idleOn)
 	f.reporter("host")
 	f.reporter("guest")
 	match := f.startMatch(2, "host", "guest")

@@ -61,17 +61,21 @@ func TestHostRenamesTheRoomForEveryone(t *testing.T) {
 	if list := roomListFrom(t, envs); len(list.Rooms) != 1 || list.Rooms[0].Name != "Friday Doubles" {
 		t.Fatalf("room list = %+v", list.Rooms)
 	}
-	inRoom := map[string]string{}
+	inRoom, deltas := map[string]string{}, 0
 	for _, env := range envs {
 		if env.Type != protocol.TypePresenceDelta {
 			continue
 		}
+		deltas++
 		for _, u := range payloadOf[protocol.PresenceDeltaPayload](t, []protocol.Envelope{env}, protocol.TypePresenceDelta).Updated {
 			inRoom[u.Username] = u.CurrentRoomName
 		}
 	}
 	if inRoom["host"] != "Friday Doubles" || inRoom["guest"] != "Friday Doubles" {
 		t.Fatalf("presence names the members' room as %v", inRoom)
+	}
+	if deltas != 1 {
+		t.Fatalf("%d presence messages for one rename, want 1 for the whole room", deltas)
 	}
 
 	// The same name again changes nothing, and nothing goes out.
@@ -163,6 +167,49 @@ func TestRoomNameGoesThroughTheFilter(t *testing.T) {
 	}
 }
 
+func TestMutedHostCantRename(t *testing.T) {
+	f, room := renameFixture(t)
+	f.h.mod = moderation.NewManager(moderation.NewFilter(nil), &moderation.AdminStore{}, "")
+	f.h.mod.MuteNamed(f.client("host").ip, "host", "mod", "", 0)
+
+	f.rename("host", "Read this")
+	if got := room.GetName(); got != "room" {
+		t.Fatalf("a muted host renamed the room to %q", got)
+	}
+	envs := f.drain("host")
+	if got := roomStateOf(t, envs).Name; got != "room" {
+		t.Fatalf("the muted host was sent %q", got)
+	}
+	if n := payloadOf[protocol.ModNoticePayload](t, envs, protocol.TypeModNotice); !strings.Contains(n.Text, "muted") {
+		t.Fatalf("notice = %+v", n)
+	}
+	for _, name := range []string{"guest", "outside"} {
+		if envs := f.drain(name); len(envs) != 0 {
+			t.Fatalf("a muted host's name reached %s: %v", name, types(envs))
+		}
+	}
+}
+
+// Other connections and the moderator website read the name while the host
+// changes it. Only the race detector (go test -race) fails this one.
+func TestRoomNameIsReadSafelyDuringARename(t *testing.T) {
+	f, room := renameFixture(t)
+	guest := f.users["guest"]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			f.h.presenceUserFromState(guest)
+			f.h.LiveSnapshot()
+			roomStatePayload(room)
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		f.rename("host", strings.Repeat("x", 1+i%roomNameMaxLen))
+	}
+	<-done
+}
+
 func TestRoomRenamesDuringAMatchButNotQuickMatch(t *testing.T) {
 	f, room := renameFixture(t)
 
@@ -189,7 +236,7 @@ func TestRoomRenamesDuringAMatchButNotQuickMatch(t *testing.T) {
 }
 
 func TestRoomRenameRefusedRestoresTheName(t *testing.T) {
-	f, _ := newLimitFixture(t, only(once(ratelimit.ActionRoomUpdate)))
+	f, _ := newLimitFixture(t, only(once(ratelimit.ActionLobbyUpdate)))
 	host, _ := f.join("Host", playerIP)
 	host.send(protocol.TypeRoomCreate, testRoom)
 	room := decode[protocol.RoomCreatedResponse](t, mustAwait(t, host, protocol.TypeRoomCreated)).RoomID
@@ -206,6 +253,12 @@ func TestRoomRenameRefusedRestoresTheName(t *testing.T) {
 	host.collect()
 	member.collect()
 
+	// the name it already has costs nothing and isn't answered
+	host.send(protocol.TypeRoomUpdateName, protocol.RoomUpdateNameRequest{Name: "First"})
+	if envs := host.collect(); len(envs) != 0 {
+		t.Fatalf("an unchanged name was answered with %v", types(envs))
+	}
+
 	host.send(protocol.TypeRoomUpdateName, protocol.RoomUpdateNameRequest{Name: "Second"})
 	envs := host.collect()
 	st, ok := findEnvelope(envs, protocol.TypeRoomState)
@@ -213,4 +266,12 @@ func TestRoomRenameRefusedRestoresTheName(t *testing.T) {
 		t.Fatalf("refused rename answered with %v, want the room as it stands and a notice", types(envs))
 	}
 	quiet(t, member, "refused rename")
+	// another refusal right away gives the name back too, without the notice
+	host.send(protocol.TypeRoomUpdateName, protocol.RoomUpdateNameRequest{Name: "Third"})
+	envs = host.collect()
+	st, ok = findEnvelope(envs, protocol.TypeRoomState)
+	if !ok || decode[protocol.RoomStatePayload](t, st).Name != "First" || hasType(envs, protocol.TypeModNotice) {
+		t.Fatalf("second refusal answered with %v, want just the room as it stands", types(envs))
+	}
+	quiet(t, member, "second refused rename")
 }

@@ -74,8 +74,8 @@ missing file or key uses the default:
   "spectatorChatForPlayers": true,
   "rulesets": [],
   "hiddenRulesets": [],
-  "matchIdleMinutes": 20,
-  "roomIdleMinutes": 120,
+  "matchIdleMinutes": 0,
+  "roomIdleMinutes": 0,
   "matchMaxMinutes": 0,
   "idleWarningSeconds": 120,
   "connectAttempts": 5,
@@ -256,25 +256,27 @@ that changes what's offered, and when the time passes a `from` or an `until`
 
 ### Idle rooms and matches
 
-Rooms left open with nobody using them close by themselves, for everyone in
-them, the way a room closes when its host leaves. Three rules, each turned
-off by setting it to 0:
+The lobby can close rooms left open with nobody using them, for everyone in
+them, the way a room closes when its host leaves. Three rules do it, all off
+(0) unless `lobby.json` sets them. `"matchIdleMinutes": 20` and
+`"roomIdleMinutes": 120` are a reasonable start:
 
-- `matchIdleMinutes` (default 20): nobody playing the room's match has
+- `matchIdleMinutes`: nobody playing the room's match has
   pressed anything for this long. Matches run between the players' PCs, so
   the lobby only knows about input that the clients report. This rule
   applies only while every PC in the match reports it. A PC on an older
   build, joining the match or already in it, exempts the match until that PC
   leaves.
-- `roomIdleMinutes` (default 120): nobody has done anything in the room for
+- `roomIdleMinutes`: nobody has done anything in the room for
   this long while it isn't playing.
-- `matchMaxMinutes` (default 0, off): the match has run this long, input or
+- `matchMaxMinutes`: the match has run this long, input or
   not. It's the only rule that reaches matches with PCs on older builds.
 
 The room's members are warned `idleWarningSeconds` (default 120) before a
 close. The warning is cut to half the shortest rule that's on, so a match
 isn't warned as it starts. A room never closes sooner than its warning said,
-even when a check came late. The server checks the rooms when a warning or
+even when a check came late. Someone who joins the room, or its match, after
+the warning is sent it too, with the time that's left. The server checks the rooms when a warning or
 close is due, at least every 15 seconds, and at once after a reload.
 
 What keeps a room open:
@@ -353,7 +355,7 @@ second however many players cause changes.
 | `matchStart` | Start, and adding a player to a running game | 10 per minute |
 | `spectate` | Opening a live replay (each sends the viewer megabytes) | 10 per minute |
 | `roomUpdate` | Delay, prediction, live replay, late join and save data settings, seat swaps (seen only by the room) | 40 per 10 seconds |
-| `lobbyUpdate` | Going away and coming back, removing a player from a room, asking for the chat history | 30 per minute |
+| `lobbyUpdate` | Going away and coming back, removing a player from a room, renaming a room, asking for the chat history | 30 per minute |
 
 A match's live replay can start once (clients only ever ask once, when the
 match begins).
@@ -380,7 +382,7 @@ wait in seconds:
 | --- | --- |
 | Create Room | "Couldn't create room": "You're creating rooms too fast. Try again in 42 seconds." On 0.9.13-0.9.16 the Create Room window then stays on "Creating room..." until they press Cancel, as it does for any refused room. |
 | Joining a room | "Couldn't join room": "You're joining rooms too fast. Try again in 20 seconds." |
-| Start, a Quick Match search, a room setting, removing a player | A line in the room and lobby chat. A refused setting snaps back to the room's. |
+| Start, a Quick Match search, a room setting, renaming a room, removing a player | A line in the room and lobby chat. A refused setting or name snaps back to the room's. |
 | Watching a live replay | "Couldn't watch: You're opening live replays too fast. Try again in 40 seconds." |
 | Adding a player to a running game | "Couldn't add *name*: something went wrong (you're adding players too fast; try again in 30 seconds)." |
 | Going away or coming back | Nothing; the change shows up a heartbeat later. |
@@ -513,7 +515,7 @@ and `grep`; how far back it goes is journald's retention.
 | --- | --- |
 | `hello accepted`, `connection opened` | A connection: name, user id, IP, then client version and country |
 | `chat` | Every lobby, room and spectator chat line, with the sender's name, id and IP; a line the filter, a mute or the flood limit stopped also has `blocked` |
-| `lobby event` | Rooms created, joined, left, kicked from and closed, with names and IPs |
+| `lobby event` | Rooms created, renamed, joined, left, kicked from and closed, with names and IPs |
 | `game event` | Games started (every player with their IP), late joins, players leaving, failed connections and how each game ended |
 | `moderator action` | Every moderator action from the lobby, and the server's automatic bans |
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,6 +245,38 @@ func TestRulesetsTimerFiresAtFromAndUntil(t *testing.T) {
 	got, when = next()
 	if got != noRulesets || when.Before(until) {
 		t.Fatalf("at %v (until %v): %s", when, until, got)
+	}
+}
+
+// A reload of something else that lands between a from and its timer firing
+// sets the timer past it. The loop still tells everyone.
+func TestRulesetStartSurvivesAReloadBeforeItsTimer(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	reload := f.configured(rulesetsWeek)
+	var clock atomic.Int64
+	clock.Store(mustTime("2026-12-27T23:00:00Z").UnixNano()) // an hour before
+	f.h.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go f.h.Run(ctx)
+	c := &Client{hub: f.h, send: make(chan []byte, 64), ip: "192.168.1.20"}
+	hello(t, f.h, c, "mira")
+	f.waitRegistered(c)
+	heardRulesets(t, "mira", c, beforeTheCup)
+
+	clock.Store(mustTime("2026-12-28T00:00:00Z").Add(10 * time.Millisecond).UnixNano())
+	reload(strings.Replace(rulesetsWeek, "{", `{"roomJoinLimit": 20,`, 1))
+	select {
+	case raw := <-c.send:
+		var env protocol.Envelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Type != protocol.TypeGameRulesets || string(env.Data) != duringTheCup {
+			t.Fatalf("got %s %s", env.Type, env.Data)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the ruleset started, and nobody was told")
 	}
 }
 

@@ -381,7 +381,7 @@ func (h *Hub) closeRoom(roomID uint64, admin, reason string) (string, bool) {
 	if room == nil {
 		return "", false
 	}
-	name := room.Name
+	name := room.GetName()
 	h.modlog.Event(modlog.Event{Type: modlog.EventModeration, RoomID: roomID,
 		Text: admin + ": " + closeRoomDetail(roomID, name, reason)})
 	if room.Host == nil {

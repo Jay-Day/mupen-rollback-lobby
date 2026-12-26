@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jay-day/rmgk-lobby/internal/config"
+	"github.com/jay-day/rmgk-lobby/internal/moderation"
 	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/state"
 )
@@ -136,6 +137,53 @@ func TestJoinLimitsUpdateLeavesOutWhatTheLobbyDoesntAllow(t *testing.T) {
 	if _, ok := findEnvelope(f.joinWithPing("laptop", room, 20), protocol.TypeRoomJoinOK); !ok {
 		t.Fatal("a player on Wi-Fi was turned away")
 	}
+}
+
+func TestJoinLimitsUpdateThatChangesNothingAnswersTheHost(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.configured(`{"allowRoomWiredOnly": false}`)
+	f.capableUser("host")
+	f.capableUser("guest")
+	room := f.createRoom("host", 4)
+	f.joinWithPing("guest", room, 20)
+	f.drain("host")
+
+	// Only the limit that's switched off: nothing changes, and the host's
+	// control goes back.
+	f.send("host", protocol.TypeRoomUpdateJoinLimits, protocol.RoomUpdateJoinLimitsRequest{WiredOnly: true})
+	f.joinLimitsShown("host", room, 0, false)
+	if envs := f.drain("guest"); len(envs) != 0 {
+		t.Fatalf("guest was sent %v", types(envs))
+	}
+
+	// The limits it has already, all allowed, still aren't answered.
+	f.send("host", protocol.TypeRoomUpdateJoinLimits, protocol.RoomUpdateJoinLimitsRequest{})
+	if envs := f.drain("host"); len(envs) != 0 {
+		t.Fatalf("an unchanged update was answered with %v", types(envs))
+	}
+}
+
+func TestRefusedRenameHidesLimitsTheLobbyDoesntAllow(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	reload := f.configured(`{}`)
+	f.capableUser("host")
+	f.send("host", protocol.TypeRoomCreate, protocol.RoomCreateRequest{
+		Name: "room", Rom: testRom, MaxPlayers: 4, Prediction: 7, MaxPing: 100, WiredOnly: true,
+	})
+	room := f.users["host"].CurrentRoom
+	reload(`{"allowRoomWiredOnly": false}`)
+	f.drain("host")
+
+	f.send("host", protocol.TypeRoomUpdateName, protocol.RoomUpdateNameRequest{Name: " "})
+	f.joinLimitsShown("host", room, 100, false)
+
+	f.h.refuseRoomRename(f.client("host"), room, time.Second)
+	f.joinLimitsShown("host", room, 100, false)
+
+	f.h.mod = moderation.NewManager(moderation.NewFilter(nil), &moderation.AdminStore{}, "")
+	f.h.mod.MuteNamed(f.client("host").ip, "host", "mod", "", 0)
+	f.send("host", protocol.TypeRoomUpdateName, protocol.RoomUpdateNameRequest{Name: "Read this"})
+	f.joinLimitsShown("host", room, 100, false)
 }
 
 func TestJoinLimitsComeAndGoWithTheLobbysSettings(t *testing.T) {

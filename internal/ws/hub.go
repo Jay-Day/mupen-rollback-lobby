@@ -185,6 +185,9 @@ func (h *Hub) Run(ctx context.Context) {
 			idle.Reset(h.idleWait(h.sweepIdle()))
 		case <-h.rulesetsKick:
 			offered = h.armRulesets(rulesets)
+			// A from or until that passed just before the reload, whose
+			// timer this replaced, changed nothing the reload could see.
+			h.tellSwitches()
 		case <-rulesets.C:
 			h.rulesetsDue(offered)
 			offered = h.armRulesets(rulesets)
@@ -953,7 +956,7 @@ func (h *Hub) logChatIn(c *Client, req protocol.ChatSendRequest, text, blocked s
 	}
 	if roomID != 0 {
 		if room := h.state.GetRoom(roomID); room != nil {
-			m.RoomName = room.Name
+			m.RoomName = room.GetName()
 		}
 	}
 	if blocked != modlog.Delivered {
@@ -1009,7 +1012,7 @@ func (h *Hub) presenceUserFromState(u *state.User) protocol.PresenceUser {
 	}
 	if u.CurrentRoom != nil {
 		pu.CurrentRoomID = u.CurrentRoom.ID
-		pu.CurrentRoomName = u.CurrentRoom.Name
+		pu.CurrentRoomName = u.CurrentRoom.GetName()
 	}
 	// Surface the ROM a searching user is queued for, so peers can show it.
 	if u.GetState() == state.UserStateSearching {

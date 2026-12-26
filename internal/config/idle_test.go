@@ -13,9 +13,17 @@ func TestIdleRulesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.MatchIdleMinutes != 20 || s.RoomIdleMinutes != 120 || s.MatchMaxMinutes != 0 || s.IdleWarningSeconds != 120 {
+	// Nothing closes unless lobby.json says so.
+	if s.MatchIdleMinutes != 0 || s.RoomIdleMinutes != 0 || s.MatchMaxMinutes != 0 || s.IdleWarningSeconds != 120 {
 		t.Fatalf("defaults = %d, %d, %d, %d", s.MatchIdleMinutes, s.RoomIdleMinutes, s.MatchMaxMinutes,
 			s.IdleWarningSeconds)
+	}
+	if got := s.IdleLimits(time.Minute); !got.Off() {
+		t.Fatalf("the defaults have rules on: %+v", got)
+	}
+	s, _, err = Parse([]byte(`{"matchIdleMinutes": 20, "roomIdleMinutes": 120}`))
+	if err != nil {
+		t.Fatal(err)
 	}
 	want := IdleLimits{MatchIdle: 20 * time.Minute, RoomIdle: 2 * time.Hour, Warning: 2 * time.Minute}
 	if got := s.IdleLimits(time.Minute); got != want {
@@ -97,9 +105,6 @@ func TestIdleWarningIsShorterThanTheLimits(t *testing.T) {
 	if !s.IdleLimits(time.Minute).Off() {
 		t.Fatal("every rule off should be Off")
 	}
-	if Defaults().IdleLimits(time.Minute).Off() {
-		t.Fatal("the defaults have rules on")
-	}
 }
 
 func TestIdleRulesReload(t *testing.T) {
@@ -128,10 +133,12 @@ func TestIdleRulesReload(t *testing.T) {
 	if changes := diff(s1, s2); len(changes) != 2 || changes[0] != "matchIdleMinutes" || changes[1] != "0 (was 30)" {
 		t.Fatalf("reload diff = %v", changes)
 	}
-	// Taken out, the defaults are back.
+	// Taken out, the defaults are back: off.
+	write(t, path, `{"matchIdleMinutes": 30, "matchMaxMinutes": 180}`)
+	st.Reload()
 	write(t, path, `{}`)
 	st.Reload()
-	if got := st.Get(); got.MatchIdleMinutes != 20 || got.MatchMaxMinutes != 0 || len(seen) != 2 {
+	if got := st.Get(); got.MatchIdleMinutes != 0 || got.MatchMaxMinutes != 0 || len(seen) != 3 {
 		t.Fatalf("taken out: %d, %d, %v", got.MatchIdleMinutes, got.MatchMaxMinutes, seen)
 	}
 }

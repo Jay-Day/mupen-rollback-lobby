@@ -29,8 +29,9 @@ import (
 //     roomIdleMinutes (noteRoomActivity's callers say what counts).
 //
 // The room's members are warned first (IDLE_WARNING, or a room chat line for
-// clients that can't show it), and the room never closes sooner than the
-// warning said. Input clears a matchIdle warning, anything done in the room a
+// clients that can't show it), whoever joins the room or its match later hears
+// a warning that still holds (repeatIdleWarning), and the room never closes
+// sooner than the warning said. Input clears a matchIdle warning, anything done in the room a
 // roomIdle one (IDLE_WARNING_CLEARED); only the match ending clears matchMax.
 // A reload that turns a rule off or lengthens it clears its warning too.
 //
@@ -439,8 +440,47 @@ func (h *Hub) checkIdle(cfg *config.Settings, lim config.IdleLimits, room *state
 // IDLE_WARNING to the clients that show it, a room chat line to the rest.
 // Callers hold idle.mu, so a clear can't overtake it.
 func (h *Hub) sendIdleWarning(room *state.Room, w idleWarning, left time.Duration, minutes int) {
-	seconds := int((left + time.Second - 1) / time.Second)
 	current, old := idleMembers(room)
+	seconds := sendIdleWarningTo(current, old, room, w, left, minutes)
+	slog.Info("idle warning", "room", room.ID, "match", w.matchID, "rule", w.rule, "seconds_left", seconds,
+		"told", len(current), "told_in_chat", len(old))
+}
+
+// repeatIdleWarning tells pc, which just joined room or its match, the
+// warning the members were given before, with the time that's left. Call it
+// after the message that puts pc in the room: clients ignore a warning about
+// a room they aren't in.
+func (h *Hub) repeatIdleWarning(room *state.Room, pc *state.User) {
+	if h.idle == nil {
+		return
+	}
+	pc = pc.Primary()
+	h.idle.mu.Lock()
+	defer h.idle.mu.Unlock()
+	ri := h.idle.rooms[room.ID]
+	if ri == nil || ri.room != room || ri.closing || ri.warned == "" {
+		return
+	}
+	minutes := idleRuleMinutes(h.cfg(), ri.warned)
+	if minutes == 0 {
+		return // a reload just turned the rule off; the next check clears it
+	}
+	var current, old []*state.User
+	if pc.InputActivity {
+		current = []*state.User{pc}
+	} else {
+		old = []*state.User{pc}
+	}
+	left := max(ri.closeAt.Sub(h.now()), time.Second)
+	seconds := sendIdleWarningTo(current, old, room, idleWarning{rule: ri.warned, matchID: ri.warnedMatch}, left, minutes)
+	slog.Info("idle warning repeated", "room", room.ID, "match", ri.warnedMatch, "rule", ri.warned,
+		"seconds_left", seconds, "user", pc.Username)
+}
+
+// sendIdleWarningTo sends warning w to the PCs in current (IDLE_WARNING) and
+// old (a room chat line), and returns the seconds left it gave them.
+func sendIdleWarningTo(current, old []*state.User, room *state.Room, w idleWarning, left time.Duration, minutes int) int {
+	seconds := int((left + time.Second - 1) / time.Second)
 	payload := protocol.IdleWarningPayload{
 		Scope: w.scope(), RoomID: room.ID, MatchID: w.matchID,
 		SecondsLeft: seconds, Rule: w.rule, LimitMinutes: minutes,
@@ -459,8 +499,7 @@ func (h *Hub) sendIdleWarning(room *state.Room, w idleWarning, left time.Duratio
 			sendIdle(pc, protocol.TypeChatMsg, line)
 		}
 	}
-	slog.Info("idle warning", "room", room.ID, "match", w.matchID, "rule", w.rule, "seconds_left", seconds,
-		"told", len(current), "told_in_chat", len(old))
+	return seconds
 }
 
 // sendIdleCleared tells room's members that its warning w no longer holds.

@@ -96,7 +96,7 @@ func (h *Hub) LiveSnapshot() LiveSnapshot {
 			Connected: u.JoinedAt, Status: liveStatus(u), Country: knownCountry(u.Country),
 		}
 		if room := u.CurrentRoom; room != nil {
-			lu.RoomID, lu.RoomName = room.ID, room.Name
+			lu.RoomID, lu.RoomName = room.ID, room.GetName()
 		}
 		if h.mod != nil {
 			if s, muted := h.mod.IsMuted(c.ip); muted {
