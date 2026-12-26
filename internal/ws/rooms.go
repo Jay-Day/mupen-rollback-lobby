@@ -49,9 +49,10 @@ func onWiFi(u *state.User) bool {
 // server can't measure the path between two players. From a client with ping
 // checks, only a measured ping is held to the limit: an estimate alone never
 // turns anyone away, and the in-room measurement gates Start anyway. Older
-// clients don't say which theirs is, so theirs is held to it as sent.
-func joinLimitsRefusal(u *state.User, room *state.Room, pingMs int, measured bool) string {
-	maxPing, wiredOnly := room.JoinLimits()
+// clients don't say which theirs is, so theirs is held to it as sent. A
+// limit lobby.json doesn't allow turns nobody away (joinLimits).
+func (h *Hub) joinLimitsRefusal(u *state.User, room *state.Room, pingMs int, measured bool) string {
+	maxPing, wiredOnly := h.joinLimits(room)
 	if wiredOnly {
 		for _, member := range u.Group() {
 			if onWiFi(member) {
@@ -93,6 +94,25 @@ func joinRefusal(u *state.User, room *state.Room) string {
 	return ""
 }
 
+// cleanRoomName is a requested room name as rooms keep it: cleaned like chat,
+// trimmed and clipped to roomNameMaxLen. "" when nothing is left of it.
+func cleanRoomName(s string) string {
+	return clipRunes(strings.TrimSpace(cleanText(s)), roomNameMaxLen)
+}
+
+// roomNameBlocked reports whether the moderation filter refuses a room name.
+// Room names show up in every client's room list — filter them like chat.
+func (h *Hub) roomNameBlocked(c *Client, name string) bool {
+	if h.mod == nil {
+		return false
+	}
+	term, hit := h.mod.FilterMessage(name)
+	if hit {
+		slog.Info("room name blocked by filter", "user", c.user.Username, "ip", c.ip, "term", term)
+	}
+	return hit
+}
+
 func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 	var req protocol.RoomCreateRequest
 	if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -100,19 +120,15 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 		return
 	}
 
-	name := clipRunes(strings.TrimSpace(cleanText(req.Name)), roomNameMaxLen)
+	name := cleanRoomName(req.Name)
 	rom := strings.TrimSpace(req.Rom.Name)
 	if name == "" || rom == "" {
 		c.sendRoomCreateFail(env.ID, protocol.ReasonInvalidPayload)
 		return
 	}
-	// Room names show up in every client's room list — filter them like chat.
-	if h.mod != nil {
-		if term, hit := h.mod.FilterMessage(name); hit {
-			c.sendRoomCreateFail(env.ID, protocol.ReasonInvalidPayload)
-			slog.Info("room name blocked by filter", "user", c.user.Username, "ip", c.ip, "term", term)
-			return
-		}
+	if h.roomNameBlocked(c, name) {
+		c.sendRoomCreateFail(env.ID, protocol.ReasonInvalidPayload)
+		return
 	}
 	if req.MaxPlayers < minRoomPlayers {
 		req.MaxPlayers = minRoomPlayers
@@ -151,6 +167,8 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 	if req.Visibility == "invite_only" {
 		visibility = state.VisibilityInviteOnly
 	}
+	// Clients that don't know lobby.json can turn a limit off still send it.
+	maxPing, wiredOnly := allowedJoinLimits(h.cfg(), clampJoinPing(req.MaxPing), req.WiredOnly)
 
 	room := &state.Room{
 		ID:         h.state.NextRoomID(),
@@ -169,8 +187,8 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 		PredictionAuto: true,
 		Visibility:     visibility,
 		Password:       req.Password,
-		MaxPing:        clampJoinPing(req.MaxPing),
-		WiredOnly:      req.WiredOnly,
+		MaxPing:        maxPing,
+		WiredOnly:      wiredOnly,
 		Players:        nil,
 		State:          state.RoomStateWaiting,
 		CreatedAt:      time.Now(),
@@ -185,6 +203,7 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 	}
 
 	h.state.AddRoom(room)
+	h.noteRoomActivity(room)
 	h.dequeueQuickMatch(c)
 
 	slog.Info("room created",
@@ -194,7 +213,7 @@ func (h *Hub) handleRoomCreate(c *Client, env protocol.Envelope) {
 
 	// 1) Tell the host
 	c.sendEnvelope(protocol.TypeRoomCreated, env.ID, protocol.RoomCreatedResponse{RoomID: room.ID})
-	c.sendEnvelope(protocol.TypeRoomState, "", roomStatePayload(room))
+	c.sendEnvelope(protocol.TypeRoomState, "", h.roomState(room))
 
 	// 2) Broadcast the new room list and the state change of everyone seated
 	h.broadcastRoomList()
@@ -250,7 +269,7 @@ func (h *Hub) handleRoomJoin(c *Client, env protocol.Envelope) {
 		return
 	}
 	// Before the password: the limits are public, so there's no point asking.
-	if reason := joinLimitsRefusal(c.user, room, req.PingMs, req.PingMeasured); reason != "" {
+	if reason := h.joinLimitsRefusal(c.user, room, req.PingMs, req.PingMeasured); reason != "" {
 		c.sendRoomJoinFail(env.ID, reason)
 		return
 	}
@@ -281,9 +300,10 @@ func (h *Hub) announceRoomJoin(c *Client, room *state.Room, id string) {
 		"id", room.ID, "user", c.user.Username,
 		"slot", len(room.Players), "of", room.MaxPlayers)
 	h.logRoomJoined(room, c.user, c.ip)
+	h.noteRoomActivity(room)
 
 	// Tell the joiner first so their UI flips into the room view.
-	c.sendEnvelope(protocol.TypeRoomJoinOK, id, roomStatePayload(room))
+	c.sendEnvelope(protocol.TypeRoomJoinOK, id, h.roomState(room))
 
 	// Broadcast updated room state to everyone seated (including the joiner —
 	// keeps the joiner's view consistent with what other members see).
@@ -407,6 +427,7 @@ func (h *Hub) handleRoomUpdateSettings(c *Client, env protocol.Envelope) {
 		req.Pacing = maxPacing
 	}
 
+	byHand := delayByHand(room, c.user, req.DelayAuto)
 	seatChanged := setGroupDelay(room, c.user, req.Delay, req.DelayAuto)
 	sharedUnchanged := room.Delay == req.Delay && room.Prediction == req.Prediction &&
 		room.Pacing == req.Pacing &&
@@ -422,6 +443,9 @@ func (h *Hub) handleRoomUpdateSettings(c *Client, env protocol.Envelope) {
 		"delayAuto", req.DelayAuto, "predAuto", req.PredictionAuto, "by", c.user.Username)
 
 	h.broadcastRoomState(room)
+	if !sharedUnchanged || byHand {
+		h.noteRoomActivity(room)
+	}
 }
 
 // acceptsRollbackSettings reports whether a room takes delay and prediction
@@ -452,12 +476,16 @@ func (h *Hub) handleRoomUpdateDelay(c *Client, env protocol.Envelope) {
 	} else if req.Delay > maxDelay {
 		req.Delay = maxDelay
 	}
+	byHand := delayByHand(room, c.user, req.DelayAuto)
 	if !setGroupDelay(room, c.user, req.Delay, req.DelayAuto) {
 		return
 	}
 	slog.Info("player frame delay updated", "room", room.ID, "delay", req.Delay,
 		"delayAuto", req.DelayAuto, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	if byHand {
+		h.noteRoomActivity(room)
+	}
 }
 
 // handleRoomUpdatePlayerSettings is retained for compatibility with clients
@@ -481,6 +509,7 @@ func (h *Hub) handleRoomUpdatePlayerSettings(c *Client, env protocol.Envelope) {
 	} else if req.Delay > maxDelay {
 		req.Delay = maxDelay
 	}
+	byHand := delayByHand(room, c.user, req.DelayAuto)
 	delayChanged := setGroupDelay(room, c.user, req.Delay, req.DelayAuto)
 	predictionChanged := false
 	if room.Host != nil && room.Host.ID == c.user.ID {
@@ -498,6 +527,9 @@ func (h *Hub) handleRoomUpdatePlayerSettings(c *Client, env protocol.Envelope) {
 		"delay", req.Delay, "delayAuto", req.DelayAuto,
 		"roomPredictionChanged", predictionChanged, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	if predictionChanged || byHand {
+		h.noteRoomActivity(room)
+	}
 }
 
 // handleRoomUpdatePrediction stores the room-wide prediction window. The
@@ -537,6 +569,7 @@ func (h *Hub) handleRoomUpdatePrediction(c *Client, env protocol.Envelope) {
 		"prediction", req.Prediction, "predictionAuto", req.PredictionAuto,
 		"by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // handleRoomUpdateLiveReplay publishes the host's pre-match streaming choice
@@ -568,6 +601,7 @@ func (h *Hub) handleRoomUpdateLiveReplay(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room live replay updated", "room", room.ID, "enabled", req.Enabled, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // handleRoomUpdateLateJoin turns late join on or off for the room's next
@@ -600,11 +634,13 @@ func (h *Hub) handleRoomUpdateLateJoin(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room late join updated", "room", room.ID, "enabled", req.Enabled, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // handleRoomUpdateJoinLimits changes who may join the room from now on.
 // Host-only, in any state: it only affects joins, so a running match is no
-// reason to wait. Players already seated stay.
+// reason to wait. Players already seated stay. A limit lobby.json doesn't
+// allow is left unset (clients that don't know that still send it).
 func (h *Hub) handleRoomUpdateJoinLimits(c *Client, env protocol.Envelope) {
 	var req protocol.RoomUpdateJoinLimitsRequest
 	if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -621,14 +657,15 @@ func (h *Hub) handleRoomUpdateJoinLimits(c *Client, env protocol.Envelope) {
 	if room.QuickMatch || room.Private {
 		return
 	}
-	maxPing := clampJoinPing(req.MaxPing)
-	if !room.SetJoinLimits(maxPing, req.WiredOnly) {
+	maxPing, wiredOnly := allowedJoinLimits(h.cfg(), clampJoinPing(req.MaxPing), req.WiredOnly)
+	if !room.SetJoinLimits(maxPing, wiredOnly) {
 		return
 	}
-	slog.Info("room join limits updated", "room", room.ID, "maxPing", maxPing, "wiredOnly", req.WiredOnly,
+	slog.Info("room join limits updated", "room", room.ID, "maxPing", maxPing, "wiredOnly", wiredOnly,
 		"by", c.user.Username)
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
+	h.noteRoomActivity(room)
 }
 
 // roomResizable reports whether the host may change the room's seat count:
@@ -671,6 +708,62 @@ func (h *Hub) handleRoomUpdateMaxPlayers(c *Client, env protocol.Envelope) {
 	slog.Info("room size updated", "room", room.ID, "max", req.MaxPlayers, "by", c.user.Username)
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
+	h.noteRoomActivity(room)
+}
+
+// roomRenamable reports whether the host may rename the room: a quick match
+// room's host is only whoever queued first.
+func roomRenamable(r *state.Room) bool {
+	return !r.QuickMatch
+}
+
+// handleRoomUpdateName renames the room. Host-only, in any state, like the
+// join limits: the name is no part of a match. It's cleaned and filtered as
+// at ROOM_CREATE; a name that's refused leaves the room as it was, and the
+// host is sent the room again so its field goes back to the name.
+func (h *Hub) handleRoomUpdateName(c *Client, env protocol.Envelope) {
+	var req protocol.RoomUpdateNameRequest
+	if err := json.Unmarshal(env.Data, &req); err != nil {
+		return
+	}
+	room := c.user.CurrentRoom
+	if room == nil {
+		return
+	}
+	if room.Host == nil || room.Host.ID != c.user.ID {
+		slog.Debug("ROOM_UPDATE_NAME rejected: not host", "user", c.user.Username, "room", room.ID)
+		return
+	}
+	if !roomRenamable(room) {
+		return
+	}
+	if ok, retry := h.allowAction(c, ratelimit.ActionRoomUpdate); !ok {
+		h.refuseRoomUpdate(c, room, retry)
+		return
+	}
+	name := cleanRoomName(req.Name)
+	if name == "" || h.roomNameBlocked(c, name) {
+		c.sendEnvelope(protocol.TypeRoomState, "", h.roomState(room))
+		if name != "" {
+			c.notice("warn", "That room name was blocked by the chat filter.")
+		}
+		return
+	}
+	_, _, old, _, _, _ := room.Snapshot()
+	if !room.SetName(name) {
+		return
+	}
+	slog.Info("room renamed", "room", room.ID, "name", name, "by", c.user.Username)
+	h.logRoomRenamed(room, c.user, old, name)
+	h.broadcastRoomState(room)
+	h.broadcastRoomList()
+	// Everyone in it is shown in the room by its name.
+	for _, seat := range room.Players {
+		if seat.User != nil {
+			h.broadcastPresenceUpdated(seat.User)
+		}
+	}
+	h.noteRoomActivity(room)
 }
 
 // Save data limits, matching the client's: the cartridge saves a match can
@@ -743,6 +836,7 @@ func (h *Hub) handleRoomUpdateSaveData(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room save data updated", "room", room.ID, "enabled", req.Enabled, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // roomPlayersTakeSaveData reports whether every seated player can play the
@@ -868,6 +962,7 @@ func (h *Hub) handleRoomUpdateGameOptions(c *Client, env protocol.Envelope) {
 	slog.Info("room game options updated", "room", room.ID, "options", ids, "preset", presetID, "by", c.user.Username)
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
+	h.noteRoomActivity(room)
 }
 
 // parseGameOptions checks the host's list and returns it as the room keeps it.
@@ -1058,6 +1153,7 @@ func (h *Hub) handleRoomSwapSlots(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room slots swapped", "room", room.ID, "a", req.SlotA, "b", req.SlotB, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	h.noteRoomActivity(room)
 }
 
 // handleRoomKick lets the host remove another player from the room (and the
@@ -1151,6 +1247,7 @@ func (h *Hub) startMatchInRoom(room *state.Room, initiator string) {
 	room.MarkStarted()
 	room.SetState(state.RoomStateInGame)
 	h.logGameStarted(room, match)
+	h.noteMatchBegan(room, match)
 
 	// Push the new room state first so clients know we've left "waiting".
 	h.broadcastRoomState(room)
@@ -1256,15 +1353,18 @@ func (h *Hub) removeUserFromRoom(u *state.User, room *state.Room, reason string)
 	// host can end the room themselves when they're done. GekkoNet feeds zero
 	// input for the dropped actor(s) so the abandoned slots simply go idle.
 	dissolve := room.Host != nil && room.Host.ID == u.ID
-	if dissolve {
+	// Two paths can end a room at once (its host leaving as an idle close
+	// runs, say): only the first tells its members and removes it.
+	alreadyClosed := dissolve && !room.MarkClosed()
+	if dissolve && !alreadyClosed {
 		slog.Info("dissolving room",
 			"id", room.ID, "trigger", u.Username, "reason", reason,
 			"remaining_seats", len(room.Players))
-		// Members normally see "host_left"; a moderator close is surfaced as
-		// its own reason so clients can attribute it correctly.
+		// Members normally see "host_left"; a moderator or idle close is
+		// surfaced as its own reason so clients can attribute it correctly.
 		memberReason := "host_left"
-		if reason == "admin_closed" {
-			memberReason = "admin_closed"
+		if reason == "admin_closed" || reason == protocol.ReasonIdle {
+			memberReason = reason
 		}
 		// Snapshot first: unseatUser mutates room.Players while we iterate.
 		seats := append([]*state.RoomSeat(nil), room.Players...)
@@ -1278,13 +1378,18 @@ func (h *Hub) removeUserFromRoom(u *state.User, room *state.Room, reason string)
 			sendRoomLeft(member, memberReason)
 		}
 		h.state.RemoveRoom(room.ID)
+		if matchID != 0 {
+			h.state.RemoveMatch(matchID)
+		}
+		h.idle.forget(room)
 		h.logRoomLeft(room, u, reason)
 		h.modlog.RoomClosed(room.ID, room.Name, gameEndReason(room, reason),
 			"Room \""+room.Name+"\" closed: "+roomClosedText(reason))
-	} else {
+	} else if !dissolve {
 		h.logRoomLeft(room, u, reason)
 		// Otherwise the room still exists; push updated state to remaining members.
 		h.broadcastRoomState(room)
+		h.noteRoomActivity(room)
 	}
 
 	// End any broadcast tied to the match this user just left. A host-dissolve
@@ -1381,8 +1486,9 @@ func (h *Hub) broadcastMatchPeerLeft(room *state.Room, departing *state.User, ma
 	// Skip kicks — those carry their own host-removal notice, and a kicked player
 	// didn't choose to drop. This is the single chokepoint every drop funnels
 	// through (Drop Game, Leave mid-match, window-close, disconnect), so it fires
-	// once per drop regardless of how the player left.
-	if reason != "kicked" {
+	// once per drop regardless of how the player left. Nor when the lobby
+	// closed an idle room: nobody dropped.
+	if reason != "kicked" && reason != protocol.ReasonIdle {
 		h.sendRoomChatAs(room, departing, "I dropped from the game.")
 	}
 	h.modlog.GamePlayerLeft(matchID, departing.ID, reason)
@@ -1468,6 +1574,7 @@ func (h *Hub) handleMatchFinished(c *Client, env protocol.Envelope) {
 	h.state.RemoveMatch(match.ID)
 	h.broadcasts.endByMatch(match.ID) // host ended the match → stop any broadcast
 	room.SetState(state.RoomStateWaiting)
+	h.noteMatchEnded(room)
 	for _, seat := range room.Players {
 		if seat.User == nil || seat.User.Primary() == c.user {
 			continue
@@ -1523,16 +1630,16 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 		Rooms: make([]protocol.RoomSummary, 0, len(rooms)),
 	}
 	for _, r := range rooms {
-		id, hostID, _, players, max, st := r.Snapshot()
+		id, hostID, name, players, max, st := r.Snapshot()
 		hostName := ""
 		if r.Host != nil {
 			hostName = r.Host.Username
 		}
 		matchID, broadcasting, viewerIDs := h.broadcasts.roomBroadcastViewers(id)
-		maxPing, wiredOnly := r.JoinLimits()
+		maxPing, wiredOnly := h.joinLimits(r)
 		payload.Rooms = append(payload.Rooms, protocol.RoomSummary{
 			ID:       id,
-			Name:     r.Name,
+			Name:     name,
 			HostID:   hostID,
 			HostName: hostName,
 			Rom: protocol.RomInfo{
@@ -1563,7 +1670,7 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 
 // broadcastRoomState sends the full room state to every user currently in it.
 func (h *Hub) broadcastRoomState(room *state.Room) {
-	h.broadcastToRoom(room, protocol.TypeRoomState, roomStatePayload(room))
+	h.broadcastToRoom(room, protocol.TypeRoomState, h.roomState(room))
 }
 
 // broadcastToRoom sends a message to every seated player in the given room.
@@ -1587,6 +1694,19 @@ func (h *Hub) broadcastToRoom(room *state.Room, msgType string, data any) {
 	}
 }
 
+// roomState is ROOM_STATE (and ROOM_JOIN_OK) for room as players see it:
+// roomStatePayload, with only the join limits lobby.json allows. Send this.
+func (h *Hub) roomState(r *state.Room) protocol.RoomStatePayload {
+	out := roomStatePayload(r)
+	if out.JoinLimits != nil {
+		maxPing, wiredOnly := h.joinLimits(r)
+		out.JoinLimits = &protocol.RoomJoinLimitsPayload{MaxPing: maxPing, WiredOnly: wiredOnly}
+	}
+	return out
+}
+
+// roomStatePayload is room r as it's stored, join limits lobby.json may have
+// turned off included. Players are sent roomState.
 func roomStatePayload(r *state.Room) protocol.RoomStatePayload {
 	out := protocol.RoomStatePayload{
 		ID:                r.ID,
@@ -1604,6 +1724,7 @@ func roomStatePayload(r *state.Room) protocol.RoomStatePayload {
 		CanStartAlone:     roomCanStartAlone(r),
 		Private:           r.Private,
 		Resizable:         roomResizable(r),
+		Renamable:         roomRenamable(r),
 		GameOptions:       gameOptionsPayload(r.GameOptionList()),
 		GameOptionsPreset: gameOptionsPresetPayload(r.GameOptionsPresetInfo()),
 		Rom: protocol.RomInfo{

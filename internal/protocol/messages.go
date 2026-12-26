@@ -31,6 +31,7 @@ const (
 	TypeRoomUpdateGameOptions    = "ROOM_UPDATE_GAME_OPTIONS"
 	TypeRoomUpdateJoinLimits     = "ROOM_UPDATE_JOIN_LIMITS"
 	TypeRoomUpdateMaxPlayers     = "ROOM_UPDATE_MAX_PLAYERS"
+	TypeRoomUpdateName           = "ROOM_UPDATE_NAME"
 	TypeRoomSwapSlots            = "ROOM_SWAP_SLOTS"
 	TypePingProbeRequest         = "PING_PROBE_REQUEST"
 	TypeMatchConnected           = "MATCH_CONNECTED"
@@ -91,6 +92,13 @@ const (
 	// checks the joiner could join, then lets the two PCs exchange probe
 	// ICE_SIGNALs for a while (see PingCheckRequest).
 	TypePingCheckRequest = "PING_CHECK_REQUEST"
+	// Idle rooms and matches. MATCH_ACTIVITY: a controller on this PC had real
+	// input in the running match since the last report (never the input
+	// itself). ROOM_STILL_HERE: a member's answer to a room's IDLE_WARNING,
+	// which counts as something done in the room. Only clients that send HELLO
+	// inputActivity send them.
+	TypeMatchActivity = "MATCH_ACTIVITY"
+	TypeRoomStillHere = "ROOM_STILL_HERE"
 )
 
 // Server → Client message types
@@ -173,6 +181,29 @@ const (
 	TypePingCheckReply    = "PING_CHECK_REPLY"
 	TypePingCheckIncoming = "PING_CHECK_INCOMING"
 	TypePingCheckEnd      = "PING_CHECK_END"
+
+	// Which join limits hosts may set changed (lobby.json): a
+	// JoinLimitsAllowedPayload, to everyone logged in. HELLO_OK's joinLimits
+	// says it at login.
+	TypeJoinLimitsAllowed = "JOIN_LIMITS_ALLOWED"
+	// Whether a match's players share its spectators' chat changed
+	// (lobby.json): a SpectatorChatForPlayersPayload, to everyone logged in,
+	// though only clients that send HELLO spectatorChatLive act on it.
+	// HELLO_OK's spectatorChat says it at login.
+	TypeSpectatorChatForPlayers = "SPECTATOR_CHAT_FOR_PLAYERS"
+	// The game settings presets the lobby offers right now (lobby.json
+	// rulesets, hiddenRulesets): a GameRulesetsPayload, to each client right
+	// after HELLO_OK and to everyone logged in when they change. HELLO_OK's
+	// gameRulesets says it's sent.
+	TypeGameRulesets = "GAME_RULESETS"
+	// Idle rooms and matches (lobby.json matchIdleMinutes, roomIdleMinutes,
+	// matchMaxMinutes): IDLE_WARNING tells a room's members it closes in
+	// secondsLeft unless something happens, IDLE_WARNING_CLEARED that it
+	// doesn't any more. Only to clients that send HELLO inputActivity; the
+	// close itself is ROOM_LEFT with ReasonIdle. HELLO_OK's idleClose says the
+	// lobby does this.
+	TypeIdleWarning        = "IDLE_WARNING"
+	TypeIdleWarningCleared = "IDLE_WARNING_CLEARED"
 )
 
 // Failure reason codes
@@ -223,6 +254,23 @@ const (
 	// else that would say how many players share a PC. No more than that, on
 	// purpose, like ChallengeUnavailable.
 	ReasonPingCheckUnavailable = "unavailable"
+	// ROOM_LEFT: the lobby closed the room for sitting idle (IDLE_WARNING).
+	ReasonIdle = "idle"
+)
+
+// IDLE_WARNING's scope: the running match, or the room while nobody plays.
+const (
+	IdleScopeMatch = "match"
+	IdleScopeRoom  = "room"
+)
+
+// IDLE_WARNING's rule: which lobby.json limit closes the room. Only
+// IdleRuleMatchMax can't be put off: input clears IdleRuleMatchIdle
+// (MATCH_ACTIVITY), anything done in the room clears IdleRuleRoomIdle.
+const (
+	IdleRuleMatchIdle = "matchIdle" // no controller input in the match (matchIdleMinutes)
+	IdleRuleMatchMax  = "matchMax"  // the match ran as long as one may (matchMaxMinutes)
+	IdleRuleRoomIdle  = "roomIdle"  // nothing done in the room (roomIdleMinutes)
 )
 
 // How a challenge ended, or why CHALLENGE_SEND was refused (ReasonNeedsUpdate
@@ -280,6 +328,11 @@ type HelloRequest struct {
 	// and tells spectators the players can read it. A spectator without it was
 	// promised they can't, so the players don't get that spectator's lines.
 	SpectatorChat bool `json:"spectatorChat,omitempty"`
+	// Advertises that this client handles SPECTATOR_CHAT_FOR_PLAYERS, so what it
+	// shows follows lobby.json's spectatorChatForPlayers as it changes. A client
+	// without it keeps what HELLO_OK said: if that left spectatorChat out, it
+	// stays out of the players' side of spectator chat until it reconnects.
+	SpectatorChatLive bool `json:"spectatorChatLive,omitempty"`
 	// Advertises support for matches that start from the host's save data.
 	// Such a match can't start, or take a late joiner, without it.
 	SaveData bool `json:"saveData,omitempty"`
@@ -301,6 +354,10 @@ type HelloRequest struct {
 	// Advertises that this client keeps a log of challenges, so it hears through
 	// CHALLENGE_MISSED of the ones refused while its players were in a match.
 	ChallengeLog bool `json:"challengeLog,omitempty"`
+	// Advertises that this client reports controller input in its matches
+	// (MATCH_ACTIVITY) and shows IDLE_WARNING. A match is only closed for
+	// lack of input when every PC playing it sets this.
+	InputActivity bool `json:"inputActivity,omitempty"`
 }
 
 type HeartbeatRequest struct {
@@ -336,7 +393,8 @@ type RoomCreateRequest struct {
 	Pacing     int     `json:"pacing,omitempty"`
 	Visibility string  `json:"visibility,omitempty"`
 	Password   string  `json:"password,omitempty"`
-	// Join limits (see RoomJoinLimitsPayload). Zero and false take anyone.
+	// Join limits (see RoomJoinLimitsPayload). Zero and false take anyone, as
+	// does a limit the lobby doesn't allow (JoinLimitsAllowedPayload).
 	MaxPing   int  `json:"maxPing,omitempty"`
 	WiredOnly bool `json:"wiredOnly,omitempty"`
 }
@@ -472,7 +530,8 @@ type RoomUpdateGameOptionsRequest struct {
 }
 
 // RoomUpdateJoinLimitsRequest changes who may join the room from now on.
-// Host-only, in any state; players already seated stay.
+// Host-only, in any state; players already seated stay. A limit the lobby
+// doesn't allow (JoinLimitsAllowedPayload) is taken as unset.
 type RoomUpdateJoinLimitsRequest struct {
 	MaxPing   int  `json:"maxPing"`
 	WiredOnly bool `json:"wiredOnly"`
@@ -484,12 +543,117 @@ type RoomUpdateMaxPlayersRequest struct {
 	MaxPlayers int `json:"maxPlayers"`
 }
 
+// RoomUpdateNameRequest renames the room. Host-only, in any state. The name
+// is cleaned, clipped and filtered as at ROOM_CREATE; one that's refused
+// leaves the room's name as it was.
+type RoomUpdateNameRequest struct {
+	Name string `json:"name"`
+}
+
 // RoomJoinLimitsPayload is ROOM_STATE's view of the room's join limits.
 // MaxPing is the highest ping to the host a joiner may have, in ms (0 takes
 // any); WiredOnly turns away a PC whose player is on Wi-Fi or cellular.
 type RoomJoinLimitsPayload struct {
 	MaxPing   int  `json:"maxPing"`
 	WiredOnly bool `json:"wiredOnly"`
+}
+
+// JoinLimitsAllowedPayload says which join limits hosts may set on this
+// lobby (HELLO_OK's joinLimits, JOIN_LIMITS_ALLOWED). One that isn't allowed
+// is never applied, and rooms show it unset (0, false).
+type JoinLimitsAllowedPayload struct {
+	WiredOnly bool `json:"wiredOnly"`
+	MaxPing   bool `json:"maxPing"`
+}
+
+// SpectatorChatForPlayersPayload is SPECTATOR_CHAT_FOR_PLAYERS: whether a
+// match's players now share its spectators' chat, as HELLO_OK's
+// spectatorChat says at login.
+type SpectatorChatForPlayersPayload struct {
+	On bool `json:"on"`
+}
+
+// GameRulesetsPayload is GAME_RULESETS: the game settings presets
+// ("rulesets") the lobby offers right now on top of the clients' game options
+// packs, and the packs' presets it takes out. Both lists are always there,
+// empty for none. A client offers a ruleset only when its pack for Game has
+// every option the ruleset names; one with the id of one of the pack's
+// presets stands in for that preset.
+type GameRulesetsPayload struct {
+	Rulesets []GameRuleset       `json:"rulesets"`
+	Hidden   []HiddenGameRuleset `json:"hidden"`
+}
+
+// GameRuleset is one ruleset, with a game options pack preset's fields (see
+// RMG-K's Data/GameOptions/README.md) and Game, the id of the pack it's for.
+// A StageLists value is one of the option's preset lists or a share code
+// ("STG-...").
+type GameRuleset struct {
+	ID           string                     `json:"id"`
+	Game         string                     `json:"game"`
+	Label        string                     `json:"label"`
+	Description  string                     `json:"description,omitempty"`
+	Translations map[string]GameRulesetText `json:"translations,omitempty"`
+	Options      []string                   `json:"options"`
+	StageLists   map[string]string          `json:"stageLists,omitempty"`
+	WithPlayers  []GameRulesetExtra         `json:"withPlayers,omitempty"`
+}
+
+// GameRulesetText is a ruleset's, or a withPlayers entry's, text in one UI
+// language.
+type GameRulesetText struct {
+	Label       string `json:"label,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// GameRulesetExtra is a withPlayers entry: options a ruleset also turns on
+// when a match starts with at least MinPlayers players.
+type GameRulesetExtra struct {
+	MinPlayers   int                        `json:"minPlayers"`
+	Options      []string                   `json:"options"`
+	Description  string                     `json:"description,omitempty"`
+	Translations map[string]GameRulesetText `json:"translations,omitempty"`
+}
+
+// HiddenGameRuleset names a pack's preset the lobby takes out of the clients'
+// lists.
+type HiddenGameRuleset struct {
+	Game string `json:"game"`
+	ID   string `json:"id"`
+}
+
+// MatchActivityRequest is MATCH_ACTIVITY: someone on this PC gave real input
+// in match MatchID, which this PC plays in.
+type MatchActivityRequest struct {
+	MatchID uint64 `json:"matchId"`
+}
+
+// RoomStillHereRequest is ROOM_STILL_HERE: a member of room RoomID is still
+// there.
+type RoomStillHereRequest struct {
+	RoomID uint64 `json:"roomId"`
+}
+
+// IdleWarningPayload is IDLE_WARNING: room RoomID closes in SecondsLeft
+// under Rule (IdleRule*). Scope is IdleScopeMatch, with MatchID, while the
+// rule is about the running match. LimitMinutes is the rule's lobby.json
+// value, for the client's text.
+type IdleWarningPayload struct {
+	Scope        string `json:"scope"`
+	RoomID       uint64 `json:"roomId"`
+	MatchID      uint64 `json:"matchId,omitempty"`
+	SecondsLeft  int    `json:"secondsLeft"`
+	Rule         string `json:"rule"`
+	LimitMinutes int    `json:"limitMinutes"`
+}
+
+// IdleWarningClearedPayload is IDLE_WARNING_CLEARED: the room's last
+// IDLE_WARNING no longer holds (someone played or did something, the match
+// ended, or lobby.json changed). Scope and MatchID are the warning's.
+type IdleWarningClearedPayload struct {
+	Scope   string `json:"scope"`
+	RoomID  uint64 `json:"roomId"`
+	MatchID uint64 `json:"matchId,omitempty"`
 }
 
 // RoomSaveDataPayload is ROOM_STATE's view of the room's save data option.
@@ -595,7 +759,10 @@ type HelloOKResponse struct {
 	LocalPlayers bool `json:"localPlayers,omitempty"`
 	// Social tells the client private messages and challenges work here.
 	Social bool `json:"social,omitempty"`
-	// SpectatorChat tells the client a match's players share its spectators' chat here.
+	// SpectatorChat tells the client a match's players share its spectators'
+	// chat here. Left out while lobby.json turns that off, as older servers
+	// do; SPECTATOR_CHAT_FOR_PLAYERS follows when it changes. To a client
+	// without HELLO spectatorChatLive, left out holds until it reconnects.
 	SpectatorChat bool `json:"spectatorChat,omitempty"`
 	// ChallengeSettings tells the client CHALLENGE_SETTINGS works here.
 	ChallengeSettings bool `json:"challengeSettings,omitempty"`
@@ -609,6 +776,16 @@ type HelloOKResponse struct {
 	// ViewerList tells the client ROOM_LIST and BROADCAST_VIEWER_COUNT name a
 	// live replay's viewers (viewerIds) here: absent there means nobody.
 	ViewerList bool `json:"viewerList,omitempty"`
+	// JoinLimits says which join limits hosts may set here right now; always
+	// sent, and JOIN_LIMITS_ALLOWED follows when it changes. Older servers
+	// don't send it: both are allowed there.
+	JoinLimits JoinLimitsAllowedPayload `json:"joinLimits"`
+	// GameRulesets tells the client GAME_RULESETS follows HELLO_OK here, even
+	// when the lobby offers no rulesets.
+	GameRulesets bool `json:"gameRulesets,omitempty"`
+	// IdleClose tells the client this lobby closes idle rooms and matches,
+	// with IDLE_WARNING first, and takes MATCH_ACTIVITY and ROOM_STILL_HERE.
+	IdleClose bool `json:"idleClose,omitempty"`
 }
 
 type LocalPlayerAddedPayload struct {
@@ -838,6 +1015,9 @@ type RoomStatePayload struct {
 	// Resizable tells the host ROOM_UPDATE_MAX_PLAYERS works in this room
 	// (not quick match or challenge rooms). Older servers don't have it.
 	Resizable bool `json:"resizable,omitempty"`
+	// Renamable tells the host ROOM_UPDATE_NAME works in this room (not
+	// quick match rooms). Older servers don't have it.
+	Renamable bool `json:"renamable,omitempty"`
 	// GameOptionsOffered tells clients ROOM_UPDATE_GAME_OPTIONS works in this
 	// room (not quick match rooms). Older servers don't have it.
 	GameOptionsOffered bool `json:"gameOptionsOffered,omitempty"`

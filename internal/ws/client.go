@@ -49,6 +49,11 @@ type Client struct {
 	// HELLO, before the hub registers the client.
 	connLogID int64
 
+	// The lobby switches as this connection was last told them (HELLO_OK,
+	// JOIN_LIMITS_ALLOWED, SPECTATOR_CHAT_FOR_PLAYERS); nil until HELLO_OK is
+	// queued. Guarded by hub.switchesMu.
+	switchesTold *lobbySwitches
+
 	// Chat flood window. Only touched from this client's read loop, so no lock.
 	chatTimes []time.Time
 
@@ -65,6 +70,10 @@ type Client struct {
 
 	// PING_CHECK_REQUEST flood window. Same read-loop-only rule.
 	pingCheckTimes []time.Time
+
+	// When this connection's last MATCH_ACTIVITY counted (handleMatchActivity).
+	// Same read-loop-only rule.
+	matchActivityAt time.Time
 }
 
 const (

@@ -85,6 +85,24 @@ type Hub struct {
 
 	// Which blocked chat lines reach the moderators' log (chatlog.go).
 	blockedLog *blockedChatLog
+
+	// Orders what each connection is told of the lobby switches (HELLO_OK,
+	// JOIN_LIMITS_ALLOWED, SPECTATOR_CHAT_FOR_PLAYERS) against reloads, and
+	// guards Client.switchesTold (switches.go). Take before mu, never under it.
+	switchesMu sync.Mutex
+	// Tells Run to set its ruleset timer again after a reload (rulesets.go).
+	rulesetsKick chan struct{}
+
+	// The wall clock, for when rulesets are offered and rooms sit idle;
+	// tests set their own.
+	now func() time.Time
+
+	// Idle rooms and matches (idle.go): every room's idle clocks, Run's cue
+	// to check them again after a reload, and how long the idle rules'
+	// minute is (time.Minute; tests make it shorter).
+	idle       *idleTracker
+	idleKick   chan struct{}
+	idleMinute time.Duration
 }
 
 // SetModLog turns on the moderators' log. Call before Run.
@@ -113,8 +131,17 @@ func NewHub(s *state.State, udpPublicAddr string, iceConfig protocol.ICEConfigur
 		settings:      settings,
 		roomListKick:  make(chan struct{}, 1),
 		blockedLog:    newBlockedChatLog(),
+		rulesetsKick:  make(chan struct{}, 1),
+		now:           time.Now,
+		idle:          newIdleTracker(),
+		idleKick:      make(chan struct{}, 1),
+		idleMinute:    time.Minute,
 	}
 	h.broadcasts = newBroadcastManager(h)
+	// Players hear at once when a reload changes a lobby switch.
+	settings.OnChange(h.settingsChanged)
+	settings.OnChange(h.idleChanged)
+	h.warnFilteredRulesets(h.cfg())
 	return h
 }
 
@@ -140,10 +167,27 @@ func (h *Hub) Run(ctx context.Context) {
 	roomList := time.NewTimer(time.Hour)
 	roomList.Stop()
 	defer roomList.Stop()
+	// The next ruleset from or until (rulesets.go), and what was offered
+	// when it was set.
+	rulesets := time.NewTimer(time.Hour)
+	defer rulesets.Stop()
+	offered := h.armRulesets(rulesets)
+	// The next idle warning or close (idle.go).
+	idle := time.NewTimer(h.idleWait(time.Time{}))
+	defer idle.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.idleKick:
+			idle.Reset(h.idleWait(h.sweepIdle()))
+		case <-idle.C:
+			idle.Reset(h.idleWait(h.sweepIdle()))
+		case <-h.rulesetsKick:
+			offered = h.armRulesets(rulesets)
+		case <-rulesets.C:
+			h.rulesetsDue(offered)
+			offered = h.armRulesets(rulesets)
 		case <-h.roomListKick:
 			if wait := h.flushRoomList(time.Now()); wait > 0 {
 				roomList.Reset(wait)
@@ -163,6 +207,7 @@ func (h *Hub) Run(ctx context.Context) {
 			h.mu.Lock()
 			h.clients[c.user.ID] = c
 			h.mu.Unlock()
+			h.catchUpSwitches(c)
 		case c := <-h.unregister:
 			h.cleanupClient(c)
 		}
@@ -380,33 +425,35 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 	region := geo.RefineNorthAmerica(geo.RegionFromIP(c.ip), req.TzOffsetSeconds)
 
 	user := &state.User{
-		ID:            h.state.NextUserID(),
-		Username:      username,
-		State:         state.UserStateIdle,
-		PublicIP:      c.ip,
-		LocalIP:       req.LocalIP,
-		Region:        region,
-		Country:       geo.CountryFromIP(c.ip),
-		ClientVersion: clampString(req.ClientVersion, 32),
-		Connection:    clampString(req.Connection, 16),
-		Anonymous:     req.Anonymous,
-		ICESupported:  req.ICESupported,
-		LateJoin:      req.LateJoin,
-		Reseat:        req.Reseat,
-		LocalPlayers:  req.LocalPlayers,
-		Social:        req.Social,
-		SpectatorChat: req.SpectatorChat,
-		RomHashes:     romHashSet(req.RomHashes),
-		SaveData:      req.SaveData,
-		GameOptions:   req.GameOptions,
-		GameOptionsMax: clampGameOptionsMax(req.GameOptionsMax),
-		NoChallenges:  req.NoChallenges,
+		ID:                h.state.NextUserID(),
+		Username:          username,
+		State:             state.UserStateIdle,
+		PublicIP:          c.ip,
+		LocalIP:           req.LocalIP,
+		Region:            region,
+		Country:           geo.CountryFromIP(c.ip),
+		ClientVersion:     clampString(req.ClientVersion, 32),
+		Connection:        clampString(req.Connection, 16),
+		Anonymous:         req.Anonymous,
+		ICESupported:      req.ICESupported,
+		LateJoin:          req.LateJoin,
+		Reseat:            req.Reseat,
+		LocalPlayers:      req.LocalPlayers,
+		Social:            req.Social,
+		SpectatorChat:     req.SpectatorChat,
+		SpectatorChatLive: req.SpectatorChatLive,
+		RomHashes:         romHashSet(req.RomHashes),
+		SaveData:          req.SaveData,
+		GameOptions:       req.GameOptions,
+		GameOptionsMax:    clampGameOptionsMax(req.GameOptionsMax),
+		NoChallenges:      req.NoChallenges,
 		NoPrivateMessages: req.NoPrivateMessages,
-		PingCheck:     req.PingCheck,
-		ChallengeLog:  req.ChallengeLog,
-		JoinedAt:      time.Now(),
-		LastSeen:      time.Now(),
-		Send:          c.send,
+		PingCheck:         req.PingCheck,
+		ChallengeLog:      req.ChallengeLog,
+		InputActivity:     req.InputActivity,
+		JoinedAt:          time.Now(),
+		LastSeen:          time.Now(),
+		Send:              c.send,
 	}
 
 	if err := h.state.AddUser(user); err != nil {
@@ -432,14 +479,17 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 
 		LocalPlayers:      true,
 		Social:            true,
-		SpectatorChat:     true,
 		ChallengeSettings: true,
 		PMSettings:        true,
 		PingCheck:         true,
 		ChallengeLog:      true,
 		ViewerList:        true,
+		GameRulesets:      true,
+		IdleClose:         true,
 	}
-	c.sendEnvelope(protocol.TypeHelloOK, env.ID, resp)
+	// With the lobby switches: joinLimits, spectatorChat, and GAME_RULESETS
+	// after it.
+	h.sendHelloOK(c, env.ID, resp)
 
 	h.sendPresenceFull(c)
 	h.sendRoomListTo(c)
@@ -490,6 +540,8 @@ func (h *Hub) dispatch(c *Client, env protocol.Envelope) {
 		h.handleRoomUpdateJoinLimits(c, env)
 	case protocol.TypeRoomUpdateMaxPlayers:
 		h.handleRoomUpdateMaxPlayers(c, env)
+	case protocol.TypeRoomUpdateName:
+		h.handleRoomUpdateName(c, env)
 	case protocol.TypeRoomSwapSlots:
 		h.handleRoomSwapSlots(c, env)
 	case protocol.TypePingProbeRequest:
@@ -502,6 +554,10 @@ func (h *Hub) dispatch(c *Client, env protocol.Envelope) {
 		h.handleMatchPunchFailed(c, env)
 	case protocol.TypeMatchFinished:
 		h.handleMatchFinished(c, env)
+	case protocol.TypeMatchActivity:
+		h.handleMatchActivity(c, env)
+	case protocol.TypeRoomStillHere:
+		h.handleRoomStillHere(c, env)
 	case protocol.TypeQuickMatchJoin:
 		h.handleQuickMatchJoin(c, env)
 	case protocol.TypeQuickMatchCancel:
@@ -848,6 +904,7 @@ func (h *Hub) handleChatSend(c *Client, env protocol.Envelope) {
 		}
 		h.broadcastToRoom(room, protocol.TypeChatMsg, payload)
 		h.logChat(c, req, payload.Message, modlog.Delivered)
+		h.noteRoomActivity(room)
 	case channelSpectate:
 		// A live replay's viewers, and the players of the match it shows.
 		if matchID, roomID, ok := h.broadcasts.spectatorChat(c, req.MatchID, payload); ok {
@@ -930,16 +987,16 @@ func (h *Hub) handleChatHistory(c *Client, env protocol.Envelope) {
 
 func (h *Hub) presenceUserFromState(u *state.User) protocol.PresenceUser {
 	pu := protocol.PresenceUser{
-		ID:            u.ID,
-		Username:      u.Username,
-		State:         string(u.GetState()),
-		Region:        u.Region,
-		Country:       u.Country,
-		ClientVersion: u.ClientVersion,
-		Connection:    u.Connection,
-		PingToServer:  u.PingToServer,
-		Social:        u.Social,
-		NoChallenges:  u.ChallengesOff(),
+		ID:                u.ID,
+		Username:          u.Username,
+		State:             string(u.GetState()),
+		Region:            u.Region,
+		Country:           u.Country,
+		ClientVersion:     u.ClientVersion,
+		Connection:        u.Connection,
+		PingToServer:      u.PingToServer,
+		Social:            u.Social,
+		NoChallenges:      u.ChallengesOff(),
 		NoPrivateMessages: u.PrivateMessagesOff(),
 	}
 	// Withholding happens here, at the single choke point every presence

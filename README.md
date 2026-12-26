@@ -69,6 +69,15 @@ missing file or key uses the default:
   "liveReplayKeyframeSeconds": 30,
   "liveReplayKeyframeOnDemand": false,
   "quickMatchWarmupSeconds": 5,
+  "allowRoomWiredOnly": true,
+  "allowRoomMaxPing": true,
+  "spectatorChatForPlayers": true,
+  "rulesets": [],
+  "hiddenRulesets": [],
+  "matchIdleMinutes": 20,
+  "roomIdleMinutes": 120,
+  "matchMaxMinutes": 0,
+  "idleWarningSeconds": 120,
   "connectAttempts": 5,
   "connectWindowSeconds": 60,
   "connectBanSeconds": 300,
@@ -103,6 +112,15 @@ missing file or key uses the default:
 | `liveReplayKeyframeSeconds` | 10-600. How often a live replay broadcaster uploads a savestate keyframe; late viewers start from the latest one. Shorter means less catch-up for them and more upload for the broadcaster. Sent in `MATCH_BEGIN`, so it applies from the next match. RMG-K builds that don't read it use 30. |
 | `liveReplayKeyframeOnDemand` | `true` takes keyframes when viewers join instead of every `liveReplayKeyframeSeconds`. A viewer who joins when the cached keyframe is older than `liveReplayKeyframeSeconds` waits (up to 10 s) while the broadcaster takes a new one; everyone joining within the next `liveReplayKeyframeSeconds` gets that same keyframe. During a match's first `liveReplayKeyframeSeconds`, viewers replay from the start instead, which is no longer. Sent in `MATCH_BEGIN`, so turning it on or off applies from the next match; the age limit is read at each join. Broadcasters on RMG-K builds without it keep uploading on the timer. |
 | `quickMatchWarmupSeconds` | 2-60. Pause between a quick match pairing and its start, for both clients to measure ping. |
+| `allowRoomWiredOnly` | `false` takes away the "wired only" join limit, which turns away PCs on Wi-Fi or cellular: rooms let those players in, room lists and rooms show the limit unset, and a host who sets it gets a room without it. A room keeps the setting it had and applies it again when this is `true` again, unless its host changed the room's limits in between. A change applies at once, to open rooms too; nobody needs to rejoin. |
+| `allowRoomMaxPing` | The same for the "max ping" join limit, which turns away players whose ping to the host is too high. Independent of `allowRoomWiredOnly`. |
+| `spectatorChatForPlayers` | Whether a match's players share its live replay's spectator chat, reading the viewers' lines and answering them. `false` keeps them out whatever their clients say: the viewers chat among themselves, and a player's line to them goes nowhere. Players still see how many watch and who (`ROOM_LIST`, `BROADCAST_VIEWER_COUNT`). Someone watching a replay of another match is one of its viewers either way. Read for each line, so a change applies mid-match, except that turning it on leaves out some older clients (see below). |
+| `rulesets` | Game settings presets ("rulesets" in the Game settings list) the lobby offers on top of the ones in the clients' game options packs, each for as long as you say. See [Rulesets](#rulesets). |
+| `hiddenRulesets` | Pack presets to take out of the clients' lists, by `game` and `id`. See [Rulesets](#rulesets). |
+| `matchIdleMinutes` | 5-1440, or 0 for off. A room closes when nobody playing its match has pressed anything for this long. Only for matches where every PC reports its input. See [Idle rooms and matches](#idle-rooms-and-matches). |
+| `roomIdleMinutes` | 10-10080, or 0 for off. A room closes when nobody has done anything in it for this long while it isn't playing. |
+| `matchMaxMinutes` | 30-10080, or 0 for off. A room closes when its match has run this long, input or not. |
+| `idleWarningSeconds` | 30-600. How long before one of those closes the room's members are warned; at most half the shortest of the three that's on. |
 | `connectAttempts`, `connectWindowSeconds`, `connectBanSeconds` | One IP connecting more than `connectAttempts` times within `connectWindowSeconds` is refused for `connectBanSeconds`. Loopback is exempt. |
 | `maxConnectionsPerIP` | Connections one IP may hold at once (4 lets a full room share a home NAT). |
 | `roomCreateLimit` ... `lobbyUpdateWindowSeconds` | 0-1000 requests per 1-3600 seconds. Per-IP limits on the requests that reach every player; 0 lifts one. See [Rate limits](#rate-limits). |
@@ -113,6 +131,27 @@ missing file or key uses the default:
 | `adminLoginBanSeconds` | 0-315360000. How long that ban lasts; 0 is for good. Loopback is never banned: it is locked out of moderator logins for 15 minutes instead. |
 | `blockAWS` | Refuse connections from AWS address space. The server downloads Amazon's `ip-ranges.json` at startup and every 12 hours; nothing is blocked until the first download succeeds. |
 
+Clients learn which join limits hosts may set from `HELLO_OK`, which always
+has `"joinLimits": {"wiredOnly": true, "maxPing": true}` (the two settings
+above). When a reload changes either, everyone logged in gets
+`JOIN_LIMITS_ALLOWED` with the same object, and the rooms that have that
+limit are sent again (room list, and room state to their players). Older
+clients ignore the message and simply see the limit unset.
+
+`HELLO_OK`'s `spectatorChat` is `true` while `spectatorChatForPlayers` is on
+and left out while it's off, as lobbies from before spectator chat did, so
+every client keeps its players out of the chat by itself. When a reload
+changes it, everyone logged in gets `SPECTATOR_CHAT_FOR_PLAYERS` with
+`{"on": true}` or `{"on": false}`. Clients that act on it say so with
+`"spectatorChatLive": true` in `HELLO`. Others, RMG-K builds from before the
+message, keep what `HELLO_OK` told them until they reconnect, so the server
+holds them to it: turning the setting off applies to everyone at once, but
+turning it on leaves out connections without `spectatorChatLive` that logged
+in while it was off. Watching, their lines reach the other viewers and not
+the players; playing, they get no viewers' lines and their own go nowhere.
+Their local players go with them. One that logged in while the setting was
+on is out only while it's off, since its client says the players read along.
+
 If an edit doesn't parse or a value is out of range, the server logs an error
 and keeps the previous settings; at startup an invalid file stops the server.
 Each applied change is logged as `lobby config reloaded` with the old and new
@@ -121,6 +160,177 @@ values. Unknown keys, usually typos, are logged as a warning and ignored.
 `admins.json` (`RMGK_ADMINS_PATH`) and the blocklist override
 (`RMGK_BLOCKLIST_PATH`) are re-read the same way, so moderators and blocked
 terms can be added without a restart.
+
+### Rulesets
+
+A ruleset is a preset in the Game settings list of Create Room and the room:
+a name for a set of game options that the host picks in one go. The clients'
+game options packs ship some (RMG-K's `Data/GameOptions`); `rulesets` adds
+more without a client update, for a tournament say, and `hiddenRulesets`
+takes shipped ones out. A ruleset can only combine options the clients
+already have: it names option ids and can't add a patch. A client offers it
+only when its pack for `game` has every option, so a ruleset with an option
+from a newer pack shows up for players who updated.
+
+An entry has a pack preset's fields (see the packs' README), plus `game`, the
+pack's `id`, and an optional `from` and `until` ([RFC 3339]: a date, `T`, a
+time and a zone, like `2026-12-28T00:00:00Z` or `2026-12-27T19:00:00-05:00`).
+It's offered from `from` until just before `until`; either can be left out.
+
+- `id`: 1-32 of `a-z`, `0-9` and `-`, not starting with `custom-` or `user-`
+  (custom packs' and hosts' own sets). Once per `game`. A ruleset with a
+  pack preset's `id` replaces that preset, which comes back when the entry
+  goes.
+- `label`: 1-48 characters on one line, without spaces around them.
+  `description`: up to 300 characters on one line.
+- `translations`: optional, `{"ja": {"label": ..., "description": ...}}`, up
+  to 16 languages.
+- `options`: 1-16 option ids, together with `withPlayers`'.
+- `stageLists`: optional, `{"<option id>": ...}` for each stage list option
+  in `options`: one of the option's preset lists (`"competitive"`), or a
+  stage list's share code (`"STG-4083-3FMJ-TVW"`, as the stage list
+  editor copies it, up to 256 characters).
+- `withPlayers`: optional, as in a pack: `[{"minPlayers": 4, "options":
+  [...], "description": ..., "translations": ...}]`, `minPlayers` 2, 3 or 4,
+  each once, descriptions up to 256 bytes.
+
+Up to 32 rulesets and 64 hidden presets, at most 64 KB together as sent.
+Keys a ruleset doesn't have are refused, unlike unknown top-level keys, so a
+misspelled `until` can't keep a ruleset up for good. The server checks only
+these rules: whether the options exist and go together is up to each
+client's pack, and a client leaves out a ruleset it can't use.
+
+A tournament week: the Maafia Monthly ruleset is offered from Dec 28 until
+Jan 4, Remix Tournament plays on Dream Land only for those days, and Vanilla
+Tournament is out of the list meanwhile:
+
+```json
+{
+  "rulesets": [
+    {
+      "id": "maafia-monthly",
+      "game": "smash-remix-2.0.1",
+      "label": "Maafia Monthly",
+      "description": "The bracket's stage list and Remix tournament settings.",
+      "options": ["stage-list", "skip-to-css", "tournament-profile"],
+      "stageLists": { "stage-list": "STG-4083-3FMJ-TVW" },
+      "withPlayers": [ { "minPlayers": 4, "options": ["teams-default"], "description": "starts on Team Battle" } ],
+      "from": "2026-12-28T00:00:00Z",
+      "until": "2027-01-04T00:00:00Z"
+    },
+    {
+      "id": "remix-tournament",
+      "game": "smash-remix-2.0.1",
+      "label": "Remix Tournament",
+      "options": ["stage-list", "skip-to-css", "tournament-profile"],
+      "stageLists": { "stage-list": "dream-land" },
+      "from": "2026-12-28T00:00:00Z",
+      "until": "2027-01-04T00:00:00Z"
+    }
+  ],
+  "hiddenRulesets": [ { "game": "smash-remix-2.0.1", "id": "vanilla-tournament" } ]
+}
+```
+
+On Jan 4 the first two leave the list on their own and the shipped Remix
+Tournament comes back; delete them, and the `hiddenRulesets` entry, after the
+event. A `hiddenRulesets` entry has no dates, and can't name a ruleset that's
+in `rulesets` (that one replaces the preset already).
+
+Nothing is enforced: a host still picks any set of options, and a room that
+picked a ruleset keeps its options and name when the ruleset changes or goes.
+Its name is checked against the chat filter when a host picks it, like any
+preset name, so one the filter blocks can't be picked; the server logs
+`ruleset name is blocked by the chat filter` when `lobby.json` has one.
+Quick matches have no game options.
+
+On the wire, `HELLO_OK` has `"gameRulesets": true`, and `GAME_RULESETS`
+follows it, also when there's nothing to offer:
+`{"rulesets": [...], "hidden": [{"game": ..., "id": ...}]}`. `rulesets` has
+the entries offered right now, as in `lobby.json` without `from` and
+`until`. Everyone logged in gets it again whenever that changes: on a reload
+that changes what's offered, and when the time passes a `from` or an `until`
+(the server keeps a timer for the next one). Older clients ignore it.
+
+[RFC 3339]: https://www.rfc-editor.org/rfc/rfc3339
+
+### Idle rooms and matches
+
+Rooms left open with nobody using them close by themselves, for everyone in
+them, the way a room closes when its host leaves. Three rules, each turned
+off by setting it to 0:
+
+- `matchIdleMinutes` (default 20): nobody playing the room's match has
+  pressed anything for this long. Matches run between the players' PCs, so
+  the lobby only knows about input that the clients report. This rule
+  applies only while every PC in the match reports it. A PC on an older
+  build, joining the match or already in it, exempts the match until that PC
+  leaves.
+- `roomIdleMinutes` (default 120): nobody has done anything in the room for
+  this long while it isn't playing.
+- `matchMaxMinutes` (default 0, off): the match has run this long, input or
+  not. It's the only rule that reaches matches with PCs on older builds.
+
+The room's members are warned `idleWarningSeconds` (default 120) before a
+close. The warning is cut to half the shortest rule that's on, so a match
+isn't warned as it starts. A room never closes sooner than its warning said,
+even when a check came late. The server checks the rooms when a warning or
+close is due, at least every 15 seconds, and at once after a reload.
+
+What keeps a room open:
+
+- Match rules: a PC playing the match reporting input (`MATCH_ACTIVITY`,
+  about once a minute while someone plays), the match starting, and someone
+  joining it late. Spectators never count, and neither does anything else
+  done in the room during the match. A warning about `matchMaxMinutes` stays
+  until the match ends.
+- `roomIdleMinutes`: creating, joining or leaving the room; swapping seats;
+  room chat; a room setting changed by hand (game settings, a delay picked by
+  hand or Auto turned on, prediction, live replay, late join, join limits,
+  max players, name, save data, game options); starting a match; a match
+  ending; and `ROOM_STILL_HERE`, a member's answer to the warning. Auto
+  delay's own updates, which follow the measured ping, don't count, and
+  neither do watching, lobby chat or private messages.
+
+A reload applies at the check that follows it: a rule turned off or made
+longer takes its warning back, and one made shorter can warn right then.
+Quick match rooms follow the same rules. Their warmup is seconds long, so
+only `roomIdleMinutes` reaches one, after its match.
+
+On the wire, clients that report input say `"inputActivity": true` in
+`HELLO`, and `HELLO_OK` always has `"idleClose": true`. Such a client sends
+`MATCH_ACTIVITY` `{"matchId": 7}` when the match begins on it, at most
+about once a minute while someone at it plays, and right away on the first
+input after a warning. The server counts at most one a second per
+connection and ignores one for a match the sender isn't playing. These
+clients get the warnings:
+
+```
+IDLE_WARNING          {"scope":"match","roomId":3,"matchId":7,"secondsLeft":120,"rule":"matchIdle","limitMinutes":20}
+IDLE_WARNING          {"scope":"match","roomId":3,"matchId":7,"secondsLeft":120,"rule":"matchMax","limitMinutes":240}
+IDLE_WARNING          {"scope":"room","roomId":3,"secondsLeft":120,"rule":"roomIdle","limitMinutes":120}
+IDLE_WARNING_CLEARED  {"scope":"match","roomId":3,"matchId":7}
+IDLE_WARNING_CLEARED  {"scope":"room","roomId":3}
+ROOM_STILL_HERE       {"roomId":3}          (client to server)
+```
+
+`secondsLeft` counts from when the message is sent. Closing sends every
+member `ROOM_LEFT` `{"reason":"idle"}`; the players still in the match also
+get `MATCH_PEER_LEFT` with reason `idle` for the host's PC first, and the
+match's live replay viewers get `SPECTATE_END` `match_over`.
+
+Older clients show none of these. Instead, the warning reaches them as a
+room chat line from "Lobby", which also shows over the game, for example
+"Nothing has happened in this room for 2 hours. It closes in 2 minutes
+unless someone chats or changes a setting." Just before the close they get
+a `MOD_NOTICE` that shows in their lobby chat, like "Your room was closed:
+nothing happened in it for 2 hours.", since they show nothing for
+`ROOM_LEFT`'s reason. Nothing tells them that a warning was taken back.
+Every release the lobby admits stops its game when it leaves the room.
+
+The server logs `idle warning`, `idle warning cleared` and `idle room closed`
+(with the room, its match, the rule, how long it was idle and the members),
+and the moderators' log shows the room's game and the room as ended `idle`.
 
 
 ## Rate limits
