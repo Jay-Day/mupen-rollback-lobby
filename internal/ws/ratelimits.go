@@ -120,8 +120,16 @@ func (h *Hub) refuseRoomUpdate(c *Client, room *state.Room, retry time.Duration)
 	if !h.refusalDue(c, ratelimit.ActionRoomUpdate) {
 		return
 	}
-	c.sendEnvelope(protocol.TypeRoomState, "", roomStatePayload(room))
+	c.sendEnvelope(protocol.TypeRoomState, "", h.roomState(room))
 	c.notice("warn", tooFast("You're changing room settings too fast.", retry))
+}
+
+// refuseRoomRename answers a refused rename. The room goes out every time,
+// unlike other settings': the host's name field shows what they typed until it
+// does, and the lobby updates budget's notice may just have gone to a kick.
+func (h *Hub) refuseRoomRename(c *Client, room *state.Room, retry time.Duration) {
+	c.sendEnvelope(protocol.TypeRoomState, "", h.roomState(room))
+	h.refusalNotice(c, ratelimit.ActionLobbyUpdate, tooFast("You're renaming the room too fast.", retry))
 }
 
 // kindNames say what each limit covers, in the moderators' words.

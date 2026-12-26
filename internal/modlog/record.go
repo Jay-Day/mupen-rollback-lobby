@@ -86,6 +86,7 @@ const (
 	EventRoomJoined   = "room_joined"
 	EventRoomLeft     = "room_left"
 	EventRoomKick     = "room_kick"
+	EventRoomRenamed  = "room_renamed"
 	EventRoomClosed   = "room_closed"
 	EventGameStarted  = "game_started"
 	EventGameEnded    = "game_ended"
@@ -182,6 +183,8 @@ func leftText(how string) string {
 		return "was kicked by the host"
 	case "admin_closed":
 		return "was removed by a moderator"
+	case "idle":
+		return "was removed when the lobby closed the idle room"
 	case "":
 		return "left the game"
 	}
@@ -200,6 +203,7 @@ const (
 	EndPlayerDisconnect = "player disconnected"
 	EndModerator        = "closed by moderator"
 	EndAbandoned        = "abandoned"
+	EndIdle             = "idle" // the lobby closed the room for sitting idle
 	EndPunchFailed      = "punch failed"
 )
 

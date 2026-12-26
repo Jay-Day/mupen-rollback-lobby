@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -229,6 +230,89 @@ func TestPingReportIsRateLimited(t *testing.T) {
 	}
 }
 
+func TestPingReportTreatsAnIPv6HomeAsOneAddress(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	host := f.placedUser("host", "2001:db8:1:2::10", "US", "us-east")
+	f.placedUser("sibling", "2001:db8:1:2:aaaa:bbbb:cccc:dddd", "US", "us-east")
+	guest := f.placedUser("guest", "2001:db8:9:9::1", "BR", "sa")
+	room := f.createRoom("host", 4)
+	for _, name := range []string{"sibling", "guest"} {
+		f.send(name, protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	}
+	f.drainAll()
+	f.report("sibling", host.ID, 2)
+	f.filed(0, "sibling")
+	f.report("guest", host.ID, 140)
+	f.filed(1, "guest")
+	// The host's home again, through its other PC and a new privacy address.
+	f.report("sibling", guest.ID, 140)
+	host.PublicIP = "2001:db8:1:2:1234::1"
+	f.report("host", guest.ID, 140)
+	f.filed(1, "sibling", "host")
+}
+
+func TestDroppedPingReportsSpendNoBudget(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	l := ratelimit.NewActionLimiter()
+	l.SetLimits(func() ratelimit.ActionLimits { return only(once(ratelimit.ActionPingReport)) })
+	f.h.SetActionLimiter(l)
+
+	f.placedUser("host", "198.51.100.1", "US", "us-east")
+	f.placedUser("a", "203.0.113.2", "BR", "sa")
+	f.placedUser("nowhere", "192.0.2.5", "", "")
+	f.placedUser("shy", "192.0.2.6", "PE", "sa").Anonymous = true
+	room := f.createRoom("host", 4)
+	for _, name := range []string{"a", "nowhere", "shy"} {
+		f.send(name, protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+		if f.users[name].CurrentRoom != room {
+			t.Fatalf("%s not seated", name)
+		}
+	}
+	f.drainAll()
+	reportTimes := func(n int, from, to string) {
+		raw, _ := json.Marshal(protocol.PingReportRequest{PeerUserID: f.users[to].ID, RTTMs: 150})
+		c := f.client(from)
+		c.ip = f.users[from].PublicIP // each has its own budget
+		for i := 0; i < n; i++ {
+			f.h.dispatch(c, protocol.Envelope{Type: protocol.TypePingReport, Data: raw})
+		}
+	}
+	refused := func(want int) {
+		t.Helper()
+		got := 0
+		for _, rec := range l.Snapshot() {
+			got += rec.TotalRefused
+		}
+		if got != want {
+			t.Fatalf("%d refusals (strikes), want %d", got, want)
+		}
+	}
+
+	reportTimes(5, "host", "nowhere")
+	reportTimes(5, "host", "shy")
+	reportTimes(5, "shy", "host")
+	f.filed(0, "host", "shy")
+	reportTimes(1, "a", "host")
+	reportTimes(5, "host", "a") // the same link from its other end
+	f.filed(1, "host", "a")
+	refused(0)
+
+	// The host's budget is whole: a report that counts is filed, and with it
+	// spent the routine ones still aren't strikes.
+	f.users["nowhere"].Country = "PE"
+	reportTimes(5, "host", "nowhere")
+	f.filed(2, "host")
+	reportTimes(5, "host", "a")
+	reportTimes(5, "host", "shy")
+	refused(0)
+
+	// The next one that would be filed is over the limit.
+	f.users["shy"].Anonymous = false
+	reportTimes(1, "host", "shy")
+	f.filed(2, "host")
+	refused(1)
+}
+
 func TestRoomJoinMeasuredPingIsFiled(t *testing.T) {
 	f := newLateJoinFixture(t, 4)
 	f.placedUser("host", "198.51.100.1", "US", "us-east")
@@ -281,8 +365,11 @@ func TestPingTableIsSentToClientsThatAsk(t *testing.T) {
 
 	_, envs := helloWith(t, h, "192.168.1.20", map[string]any{"pingTable": true})
 	got := types(envs)
-	if len(got) < 3 || got[0] != protocol.TypeHelloOK || got[1] != protocol.TypePingTable || got[2] != protocol.TypePresenceFull {
-		t.Fatalf("sent %v, want HELLO_OK, PING_TABLE, PRESENCE_FULL, ...", got)
+	// Other messages may come in between (GAME_RULESETS does).
+	hello, table, presence := slices.Index(got, protocol.TypeHelloOK), slices.Index(got, protocol.TypePingTable),
+		slices.Index(got, protocol.TypePresenceFull)
+	if hello != 0 || table < hello || presence < table {
+		t.Fatalf("sent %v, want HELLO_OK first, then PING_TABLE before PRESENCE_FULL", got)
 	}
 	ok := payloadOf[protocol.HelloOKResponse](t, envs, protocol.TypeHelloOK)
 	if !ok.PingReports || len(ok.LastMileProbes) != 1 || ok.LastMileProbes[0] != config.DefaultLastMileProbe {
@@ -298,12 +385,12 @@ func TestPingTableIsSentToClientsThatAsk(t *testing.T) {
 	if !strings.Contains(string(env.Data), `"pingReports":true,"lastMileProbes":["stun.cloudflare.com:3478"]`) {
 		t.Fatalf("HELLO_OK %s", env.Data)
 	}
-	table := payloadOf[protocol.PingTablePayload](t, envs, protocol.TypePingTable)
-	if len(table.Cells) != 2 {
-		t.Fatalf("cells %+v", table.Cells)
+	payload := payloadOf[protocol.PingTablePayload](t, envs, protocol.TypePingTable)
+	if len(payload.Cells) != 2 {
+		t.Fatalf("cells %+v", payload.Cells)
 	}
 	// sorted by a, then b
-	de, us := table.Cells[0], table.Cells[1]
+	de, us := payload.Cells[0], payload.Cells[1]
 	if de.A != "BR" || de.B != "DE" || de.Ms != 140 || de.N != 5 || de.BackboneMs != nil {
 		t.Fatalf("BR-DE cell %+v", de)
 	}
@@ -365,6 +452,9 @@ func TestGeoOverridesApplyAtHello(t *testing.T) {
 	c, envs := helloWith(t, h, "192.168.1.20", nil)
 	if c.user.Country != "DO" || c.user.Region != "us-east" {
 		t.Fatalf("overridden user is %q/%q, want DO/us-east", c.user.Country, c.user.Region)
+	}
+	if pu := h.presenceUserFromState(c.user); pu.Country != "DO" {
+		t.Fatalf("presence says %q, want DO", pu.Country)
 	}
 	if ok := payloadOf[protocol.HelloOKResponse](t, envs, protocol.TypeHelloOK); ok.Region != "us-east" {
 		t.Fatalf("HELLO_OK region %q", ok.Region)

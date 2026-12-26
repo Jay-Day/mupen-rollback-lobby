@@ -6,11 +6,12 @@
 // The lobby files the sample under the unordered pair of places the two PCs
 // are in (Bucket: a country, with the US, Canada and Mexico split by region),
 // and publishes a pair of places (a cell) once enough different PC pairs have
-// contributed to it: the median of its recent samples.
+// contributed to it: the median of the pairs' own medians, over its recent
+// samples.
 //
 // Privacy: nothing finer than those places is kept. The samples file holds no
 // addresses and no names; per sample only the round trip, the backbone
-// estimate, the time, and a short salted tag of the two PCs' addresses, which
+// estimate, the time, and a short salted tag of the two PCs' networks, which
 // lets "different PC pairs" be counted across restarts.
 package pingstats
 
@@ -25,6 +26,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/netip"
 	"os"
 	"slices"
 	"sort"
@@ -43,12 +45,12 @@ const (
 	MaxAge            = 90 * 24 * time.Hour
 
 	// A cell is published once it holds MinSamples samples from MinPairs
-	// different PC pairs. Its backbone is published once MinSamples of them
-	// were taken with both PCs' last miles known.
+	// different PC pairs. Its backbone is published once the samples taken with
+	// both PCs' last miles known meet both by themselves.
 	MinSamples = 5
 	MinPairs   = 3
 
-	// One sample per pair of addresses per DedupeWindow; the first one wins
+	// One sample per pair of networks (Network) per DedupeWindow; the first one wins
 	// (both ends of a link report it).
 	DedupeWindow = 6 * time.Hour
 
@@ -60,7 +62,7 @@ const (
 
 const (
 	maxCells     = 4096    // pairs of places; the least recently sampled goes first
-	maxRecent    = 1 << 16 // address pairs remembered for DedupeWindow
+	maxRecent    = 1 << 16 // network pairs remembered for DedupeWindow
 	maxBucketLen = 32
 
 	// While samples come in, the published table is rebuilt at most once per
@@ -105,6 +107,22 @@ func validBucket(b string) bool {
 	return true
 }
 
+// Network is what counts as one address here: an IPv4 address whole (also
+// written as IPv6), an IPv6 address as its /64, since the PCs in a home share
+// one and privacy addresses change within it. "" for anything else.
+func Network(addr string) string {
+	a, err := netip.ParseAddr(addr)
+	if err != nil {
+		return ""
+	}
+	a = a.Unmap().WithZone("")
+	if a.Is4() {
+		return a.String()
+	}
+	p, _ := a.Prefix(64)
+	return p.String()
+}
+
 // Sample is one measured round trip between two PCs, with what the lobby
 // knows of them. The addresses are only hashed, never kept.
 type Sample struct {
@@ -117,9 +135,9 @@ type Sample struct {
 // Cell is one published pair of places.
 type Cell struct {
 	A, B        string // A <= B; equal for two PCs in the same place
-	Ms          int    // median round trip
+	Ms          int    // median of the PC pairs' median round trips
 	N           int    // samples behind Ms
-	BackboneMs  int    // median of the round trips less both last miles
+	BackboneMs  int    // the same, of the round trips less both last miles
 	HasBackbone bool   // BackboneMs is known
 }
 
@@ -192,23 +210,39 @@ func (s *Store) SetClock(now func() time.Time) {
 // Path is the file the store saves to, "" for none.
 func (s *Store) Path() string { return s.path }
 
-// Add files one sample and reports whether it was kept. It isn't when it says
-// something impossible, when either place is unknown, or when the same two
-// addresses already gave a sample within DedupeWindow.
-func (s *Store) Add(smp Sample) bool {
+// WouldAdd reports whether Add would keep smp now.
+func (s *Store) WouldAdd(smp Sample) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.admit(smp, s.now())
+	return ok
+}
+
+// admit decides whether smp may be filed, and returns its pair's digest. It
+// may not when it says something impossible, when either place is unknown,
+// when both PCs are on one network, or when the same two networks already gave
+// a sample within DedupeWindow. Call with mu held.
+func (s *Store) admit(smp Sample, now time.Time) (digest, bool) {
+	netA, netB := Network(smp.AddrA), Network(smp.AddrB)
 	if smp.RTTMs < MinRTT || smp.RTTMs > MaxRTT || !validBucket(smp.BucketA) || !validBucket(smp.BucketB) ||
-		smp.AddrA == "" || smp.AddrB == "" || smp.AddrA == smp.AddrB {
-		return false
+		netA == "" || netB == "" || netA == netB {
+		return digest{}, false
 	}
+	d := s.pairDigest(netA, netB)
+	if at, ok := s.recent[d]; ok && now.Sub(at) < DedupeWindow {
+		return digest{}, false
+	}
+	s.pruneRecent(now)
+	return d, len(s.recent) < maxRecent
+}
+
+// Add files one sample and reports whether it was kept (see admit).
+func (s *Store) Add(smp Sample) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	d := s.pairDigest(smp.AddrA, smp.AddrB)
-	if at, ok := s.recent[d]; ok && now.Sub(at) < DedupeWindow {
-		return false
-	}
-	s.pruneRecent(now)
-	if len(s.recent) >= maxRecent {
+	d, ok := s.admit(smp, now)
+	if !ok {
 		return false
 	}
 	s.recent[d] = now
@@ -231,7 +265,7 @@ func (s *Store) Add(smp Sample) bool {
 	return true
 }
 
-// pairDigest identifies the unordered pair of addresses, under the salt.
+// pairDigest identifies the unordered pair of networks, under the salt.
 func (s *Store) pairDigest(a, b string) digest {
 	if b < a {
 		a, b = b, a
@@ -253,7 +287,7 @@ func tagOf(d digest) uint32 {
 	return t
 }
 
-// pruneRecent forgets address pairs older than DedupeWindow, every few
+// pruneRecent forgets network pairs older than DedupeWindow, every few
 // minutes or when the map is full. Call with mu held.
 func (s *Store) pruneRecent(now time.Time) {
 	if now.Sub(s.pruned) < 10*time.Minute && len(s.recent) < maxRecent {
@@ -326,27 +360,25 @@ func (s *Store) Table() []Cell {
 func (s *Store) build(now time.Time) []Cell {
 	cutoff := now.Add(-MaxAge).Unix()
 	out := make([]Cell, 0)
-	var rtts, backbones []int
-	pairs := make(map[uint32]struct{})
+	var rtts, backbones pairSamples
 	for key, samples := range s.cells {
-		rtts, backbones = rtts[:0], backbones[:0]
-		clear(pairs)
+		rtts.reset()
+		backbones.reset()
 		for _, e := range samples {
 			if e.at < cutoff {
 				continue
 			}
-			rtts = append(rtts, int(e.rtt))
-			pairs[e.tag] = struct{}{}
+			rtts.add(e.tag, int(e.rtt))
 			if e.backbone >= 0 {
-				backbones = append(backbones, int(e.backbone))
+				backbones.add(e.tag, int(e.backbone))
 			}
 		}
-		if len(rtts) < MinSamples || len(pairs) < MinPairs {
+		if !rtts.enough() {
 			continue
 		}
-		c := Cell{A: key.a, B: key.b, Ms: median(rtts), N: len(rtts)}
-		if len(backbones) >= MinSamples {
-			c.BackboneMs, c.HasBackbone = median(backbones), true
+		c := Cell{A: key.a, B: key.b, Ms: rtts.typical(), N: rtts.n}
+		if backbones.enough() {
+			c.BackboneMs, c.HasBackbone = backbones.typical(), true
 		}
 		out = append(out, c)
 	}
@@ -357,6 +389,32 @@ func (s *Store) build(now time.Time) []Cell {
 		return out[i].B < out[j].B
 	})
 	return out
+}
+
+// pairSamples is one cell's values by PC pair (its tag).
+type pairSamples struct {
+	byPair map[uint32][]int
+	n      int
+}
+
+func (p *pairSamples) reset() { p.byPair, p.n = make(map[uint32][]int), 0 }
+
+func (p *pairSamples) add(tag uint32, v int) {
+	p.byPair[tag] = append(p.byPair[tag], v)
+	p.n++
+}
+
+// enough reports whether there are enough samples and pairs to publish.
+func (p *pairSamples) enough() bool { return p.n >= MinSamples && len(p.byPair) >= MinPairs }
+
+// typical is the median of the pairs' own medians, so a pair that reports
+// often weighs no more than any other.
+func (p *pairSamples) typical() int {
+	medians := make([]int, 0, len(p.byPair))
+	for _, v := range p.byPair {
+		medians = append(medians, median(v))
+	}
+	return median(medians)
 }
 
 // median sorts v and returns its middle value, the rounded mean of the two

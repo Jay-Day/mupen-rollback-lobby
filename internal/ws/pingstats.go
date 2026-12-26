@@ -3,7 +3,6 @@ package ws
 import (
 	"encoding/json"
 
-	"github.com/jay-day/rmgk-lobby/internal/moderation"
 	"github.com/jay-day/rmgk-lobby/internal/pingstats"
 	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/ratelimit"
@@ -45,23 +44,26 @@ func (h *Hub) handlePingReport(c *Client, env protocol.Envelope) {
 		return
 	}
 	// Spent only by reports that would be filed: a refusal counts toward the
-	// automatic ban, and a client never sends more than one per peer per 10
-	// minutes.
+	// automatic ban, and duplicates are routine (both ends report a link).
+	smp, ok := h.pingSample(me, them, req.RTTMs)
+	if !ok || !h.pingStats.WouldAdd(smp) {
+		return
+	}
 	if ok, _ := h.allowAction(c, ratelimit.ActionPingReport); !ok {
 		return
 	}
-	h.filePingSample(me, them, req.RTTMs)
+	h.pingStats.Add(smp)
 }
 
 // pingLinked reports whether two PCs (connection owners) could have measured
-// the ping between them: different PCs behind different public addresses,
-// in the same room or holding a ping check grant.
+// the ping between them: different PCs behind different public addresses
+// (IPv6: different /64s), in the same room or holding a ping check grant.
 func (h *Hub) pingLinked(a, b *state.User) bool {
 	if a == nil || b == nil || a == b {
 		return false
 	}
-	ipA, ipB := moderation.CanonicalIP(a.PublicIP), moderation.CanonicalIP(b.PublicIP)
-	if ipA == "" || ipB == "" || ipA == ipB {
+	netA, netB := pingstats.Network(a.PublicIP), pingstats.Network(b.PublicIP)
+	if netA == "" || netB == "" || netA == netB {
 		return false
 	}
 	if room := a.CurrentRoom; room != nil && room == b.CurrentRoom {
@@ -70,22 +72,29 @@ func (h *Hub) pingLinked(a, b *state.User) bool {
 	return h.pingChecks.linked(a, b)
 }
 
-// filePingSample files rttMs as one sample between two PCs (connection
-// owners), under their places and last miles as the lobby knows them now. It
-// reports whether the sample was kept.
-func (h *Hub) filePingSample(a, b *state.User, rttMs int) bool {
+// pingSample is rttMs as a sample between two PCs (connection owners), under
+// their places and last miles as the lobby knows them now; false when either
+// is anonymous, or there's no store.
+func (h *Hub) pingSample(a, b *state.User, rttMs int) (pingstats.Sample, bool) {
 	if h.pingStats == nil || a.Anonymous || b.Anonymous {
-		return false
+		return pingstats.Sample{}, false
 	}
-	return h.pingStats.Add(pingstats.Sample{
-		AddrA:     moderation.CanonicalIP(a.PublicIP),
-		AddrB:     moderation.CanonicalIP(b.PublicIP),
+	return pingstats.Sample{
+		AddrA:     a.PublicIP,
+		AddrB:     b.PublicIP,
 		BucketA:   pingstats.Bucket(a.Country, a.Region),
 		BucketB:   pingstats.Bucket(b.Country, b.Region),
 		RTTMs:     rttMs,
 		LastMileA: int(a.GetLastMile()),
 		LastMileB: int(b.GetLastMile()),
-	})
+	}, true
+}
+
+// filePingSample files rttMs between two PCs (see pingSample) and reports
+// whether the sample was kept.
+func (h *Hub) filePingSample(a, b *state.User, rttMs int) bool {
+	smp, ok := h.pingSample(a, b, rttMs)
+	return ok && h.pingStats.Add(smp)
 }
 
 // sendPingTable sends c the learned ping table.

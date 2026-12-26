@@ -14,13 +14,16 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/jay-day/rmgk-lobby/internal/geo"
+	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/ratelimit"
 )
 
@@ -51,6 +54,45 @@ type Settings struct {
 	// Time between a quick match pairing and its auto-start, for both
 	// clients to measure ping and publish their rollback settings.
 	QuickMatchWarmupSeconds int `json:"quickMatchWarmupSeconds"`
+
+	// Whether room hosts may turn players away by connection type (wired
+	// only: no Wi-Fi or cellular) and by ping (a maximum ping to the host).
+	// While one is off, hosts can't set it, and rooms show it unset and take
+	// everyone it would have turned away; a room that had it keeps it for
+	// when it's back on, unless its host changes the room's limits meanwhile.
+	// Clients hear the values in HELLO_OK and, when they change, in
+	// JOIN_LIMITS_ALLOWED.
+	AllowRoomWiredOnly bool `json:"allowRoomWiredOnly"`
+	AllowRoomMaxPing   bool `json:"allowRoomMaxPing"`
+
+	// Whether a match's players share its live replay's spectator chat:
+	// they read what the viewers write and can answer. Off, the viewers chat
+	// among themselves and a player's line to them goes nowhere, whatever
+	// the clients say. Read for each line, so a reload applies mid-match.
+	// Clients hear it in HELLO_OK (spectatorChat, left out while off) and,
+	// when it changes, in SPECTATOR_CHAT_FOR_PLAYERS. Turning it on leaves out
+	// connections that logged in while it was off and can't hear that.
+	SpectatorChatForPlayers bool `json:"spectatorChatForPlayers"`
+
+	// Game settings presets ("rulesets") the lobby offers on top of the
+	// clients' game options packs, each from and until when it says, and the
+	// packs' presets it takes out (rulesets.go). Clients hear the ones offered
+	// right now in GAME_RULESETS, again whenever that changes.
+	Rulesets       []Ruleset                    `json:"rulesets"`
+	HiddenRulesets []protocol.HiddenGameRuleset `json:"hiddenRulesets"`
+
+	// Idle rooms and matches (idle.go): a running match whose PCs have all
+	// reported no controller input for MatchIdleMinutes closes with its room,
+	// as long as every PC in it can report input; a room nobody is playing in
+	// closes after RoomIdleMinutes with nothing done in it; and no match runs
+	// longer than MatchMaxMinutes. 0, the default, turns a rule off. The room's members are
+	// warned IdleWarningSeconds before (never more than half the shortest
+	// limit that's on). Read at each check, so a reload applies to rooms that
+	// are already waiting.
+	MatchIdleMinutes   int `json:"matchIdleMinutes"`
+	RoomIdleMinutes    int `json:"roomIdleMinutes"`
+	MatchMaxMinutes    int `json:"matchMaxMinutes"`
+	IdleWarningSeconds int `json:"idleWarningSeconds"`
 
 	// Per-IP connect limits: more than ConnectAttempts within
 	// ConnectWindowSeconds bans the IP for ConnectBanSeconds, and one IP may
@@ -170,6 +212,13 @@ func Defaults() *Settings {
 		MinClientVersion:          "0.9.13b",
 		LiveReplayKeyframeSeconds: 30,
 		QuickMatchWarmupSeconds:   5,
+		AllowRoomWiredOnly:        true,
+		AllowRoomMaxPing:          true,
+		SpectatorChatForPlayers:   true,
+		MatchIdleMinutes:          0,
+		RoomIdleMinutes:           0,
+		MatchMaxMinutes:           0,
+		IdleWarningSeconds:        120,
 		ConnectAttempts:           limits.Attempts,
 		ConnectWindowSeconds:      int(limits.Window / time.Second),
 		ConnectBanSeconds:         int(limits.BanDuration / time.Second),
@@ -324,6 +373,13 @@ func (s *Settings) validate() error {
 	if err := s.validateLastMileProbes(); err != nil {
 		return err
 	}
+	if err := s.validateIdle(); err != nil {
+		return err
+	}
+	if err := s.validateRulesets(); err != nil {
+		return err
+	}
+	// Last: it logs the entries it skips, which only matters for a file that applies.
 	s.parseGeoOverrides()
 	return nil
 }
@@ -464,6 +520,9 @@ func (s *Settings) CountryOverrides() geo.Overrides { return s.geoOverrides }
 type Store struct {
 	path string
 	cur  atomic.Pointer[Settings]
+
+	hooksMu sync.Mutex
+	hooks   []func(old, cur *Settings) // see OnChange
 }
 
 // Open loads the settings file. A missing file gives the defaults; an
@@ -505,6 +564,25 @@ func (st *Store) Reload() {
 		return
 	}
 	slog.Info("lobby config reloaded", append([]any{"path", st.path}, changes...)...)
+	st.hooksMu.Lock()
+	hooks := slices.Clone(st.hooks)
+	st.hooksMu.Unlock()
+	for _, fn := range hooks {
+		fn(old, s)
+	}
+}
+
+// OnChange has fn called after each reload that changes any setting, with
+// the settings before and after it. fn runs on the goroutine that reloaded
+// (the file watcher's, one reload at a time), once Get returns the new
+// settings. A nil Store never reloads, so it ignores fn.
+func (st *Store) OnChange(fn func(old, cur *Settings)) {
+	if st == nil {
+		return
+	}
+	st.hooksMu.Lock()
+	defer st.hooksMu.Unlock()
+	st.hooks = append(st.hooks, fn)
 }
 
 func load(path string) (*Settings, []string, error) {
@@ -540,10 +618,26 @@ func diff(a, b *Settings) []any {
 	var out []any
 	for _, k := range keys {
 		if was, now := logValue(am[k]), logValue(bm[k]); was != now {
+			// Rulesets by name only: all of them would fill pages.
+			if k == "rulesets" {
+				was, now = rulesetNames(a), rulesetNames(b)
+				if was == now {
+					now += " edited"
+				}
+			}
 			out = append(out, k, now+" (was "+was+")")
 		}
 	}
 	return out
+}
+
+// rulesetNames lists s's rulesets as game/id, for the reload log line.
+func rulesetNames(s *Settings) string {
+	names := make([]string, 0, len(s.Rulesets))
+	for _, r := range s.Rulesets {
+		names = append(names, r.Game+"/"+r.ID)
+	}
+	return "[" + strings.Join(names, " ") + "]"
 }
 
 // logValue renders one setting for the reload log line: lists as JSON

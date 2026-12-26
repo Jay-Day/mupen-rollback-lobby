@@ -3,6 +3,8 @@ package ws
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jay-day/rmgk-lobby/internal/moderation"
@@ -11,9 +13,26 @@ import (
 	"github.com/jay-day/rmgk-lobby/internal/state"
 )
 
+// sharesSpectatorChat is a current client: it shows spectator chat and
+// follows lobby.json's spectatorChatForPlayers as it changes.
 func (f *lateJoinFixture) sharesSpectatorChat(name string) *state.User {
 	u := f.socialUser(name)
 	u.SpectatorChat = true
+	u.SpectatorChatLive = true
+	return u
+}
+
+// loggedInWithoutLive is a client that shows spectator chat but doesn't
+// follow spectatorChatForPlayers (no HELLO spectatorChatLive), logged in
+// now: it keeps what its HELLO_OK said.
+func (f *lateJoinFixture) loggedInWithoutLive(name string) *state.User {
+	f.t.Helper()
+	u := f.socialUser(name)
+	u.SpectatorChat = true
+	f.h.sendHelloOK(f.h.clients[u.ID], "", protocol.HelloOKResponse{UserID: u.ID, Username: name})
+	if _, ok := findEnvelope(f.drain(name), protocol.TypeHelloOK); !ok {
+		f.t.Fatalf("%s got no HELLO_OK", name)
+	}
 	return u
 }
 
@@ -377,6 +396,353 @@ func TestModLogFilesSpectatorChatUnderTheReplayItNames(t *testing.T) {
 			t.Fatalf("blocked line for match %d isn't filed under it: %q", m.ID, chat)
 		}
 	}
+}
+
+// spectatorChatMatchWith is a broadcast match of mira (with sam, a local
+// player, on her PC) and kart, watched by viewer and viewer2, on a lobby whose
+// lobby.json holds cfg. reload rewrites it, as the file watcher would.
+func spectatorChatMatchWith(t *testing.T, cfg string) (f *lateJoinFixture, match *state.Match, reload func(string)) {
+	f = newLateJoinFixture(t, 4)
+	reload = f.configured(cfg)
+	f.sharesSpectatorChat("mira")
+	f.addLocal("mira", "sam")
+	f.sharesSpectatorChat("kart")
+	f.sharesSpectatorChat("viewer")
+	f.sharesSpectatorChat("viewer2")
+	match = f.startMatch(3, "mira", "kart")
+	f.broadcasting(match)
+	f.watch("viewer", match)
+	f.watch("viewer2", match)
+	for name := range f.users {
+		f.drain(name)
+	}
+	return f, match, reload
+}
+
+func TestSpectatorChatForPlayersOffKeepsThePlayersOut(t *testing.T) {
+	f, match, _ := spectatorChatMatchWith(t, `{"spectatorChatForPlayers": false}`)
+	if len(match.Players) != 3 {
+		t.Fatalf("sam isn't playing: %d players", len(match.Players))
+	}
+
+	// The viewers still chat among themselves; mira's PC (sam's too) and
+	// kart's hear none of it, though their clients could show it.
+	f.sayOnSpectatorChat("viewer", "that edgeguard!!")
+	f.heardOnlyBy("that edgeguard!!", match.ID, false, "viewer", "viewer2")
+	f.sayOnSpectatorChatIn("viewer2", match.ID, "named")
+	f.heardOnlyBy("named", match.ID, false, "viewer", "viewer2")
+
+	// A player's line goes nowhere, as from a client that can't show the chat:
+	// not to the viewers, and no echo.
+	f.sayOnSpectatorChat("mira", "ty")
+	f.heardOnlyBy("ty", 0, false)
+	f.sayOnSpectatorChatIn("kart", match.ID, "gg")
+	f.heardOnlyBy("gg", 0, false)
+}
+
+func TestSpectatorChatForPlayersOffLeavesOtherReplaysAlone(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.configured(`{"spectatorChatForPlayers": false}`)
+	for _, name := range []string{"mira", "kart", "sam", "lin", "both", "onlyB"} {
+		f.sharesSpectatorChat(name)
+	}
+	a := f.startMatch(2, "mira", "kart")
+	b := f.startMatch(2, "sam", "lin")
+	f.broadcasting(a)
+	f.broadcasting(b)
+	f.watch("both", a)
+	f.watch("both", b)
+	f.watch("onlyB", b)
+	f.watch("mira", b) // plays a, watches b
+	for name := range f.users {
+		f.drain(name)
+	}
+
+	// Watching b, mira is one of its viewers, whatever she plays.
+	f.sayOnSpectatorChatIn("onlyB", b.ID, "right screen")
+	f.heardOnlyBy("right screen", b.ID, false, "both", "onlyB", "mira")
+	f.sayOnSpectatorChatIn("mira", b.ID, "from a viewer")
+	f.heardOnlyBy("from a viewer", b.ID, false, "both", "onlyB", "mira")
+	// Her own match's viewers are still out of reach.
+	f.sayOnSpectatorChatIn("mira", a.ID, "to my viewers")
+	f.heardOnlyBy("to my viewers", 0, false)
+	f.sayOnSpectatorChatIn("both", a.ID, "left screen")
+	f.heardOnlyBy("left screen", a.ID, false, "both")
+}
+
+func TestSpectatorChatForPlayersFlipsMidMatch(t *testing.T) {
+	f, match, reload := spectatorChatMatchWith(t, `{}`)
+	f.sayOnSpectatorChat("viewer", "one")
+	f.heardOnlyBy("one", match.ID, false, "viewer", "viewer2", "mira", "kart")
+
+	reload(`{"spectatorChatForPlayers": false}`)
+	f.sayOnSpectatorChat("viewer", "two")
+	f.heardOnlyBy("two", match.ID, false, "viewer", "viewer2")
+	f.sayOnSpectatorChat("kart", "three")
+	f.heardOnlyBy("three", 0, false)
+
+	reload(`{}`)
+	f.sayOnSpectatorChat("kart", "four")
+	f.heardOnlyBy("four", match.ID, true, "viewer", "viewer2", "mira", "kart")
+}
+
+func TestSpectatorChatForPlayersOffInTheModLog(t *testing.T) {
+	f, match, _ := spectatorChatMatchWith(t, `{"spectatorChatForPlayers": false}`)
+	logs := captureLogs(t)
+	log, _ := modlog.Open("")
+	f.h.SetModLog(log)
+
+	f.sayOnSpectatorChat("viewer", "viewers only")
+	f.sayOnSpectatorChat("kart", "nobody hears this")
+
+	chat := logs.lines("chat")
+	if !hasLine(chat, "channel=spectate", fmt.Sprintf("match=%d", match.ID), "text=\"viewers only\"") {
+		t.Fatalf("a viewer's line isn't logged under its replay: %q", chat)
+	}
+	if hasLine(chat, "nobody hears this") {
+		t.Fatalf("a player's line that went nowhere was logged: %q", chat)
+	}
+}
+
+// Who's watching isn't chat: with players kept out of spectator chat, they
+// still see how many watch their match and who, in BROADCAST_VIEWER_COUNT and
+// the room list (HELLO_OK's viewerList: TestHelloOKSaysWhetherPlayersShareSpectatorChat).
+func TestSpectatorChatForPlayersOffLeavesTheViewerListAlone(t *testing.T) {
+	f, match, reload := spectatorChatMatchWith(t, `{}`)
+	reload(`{"spectatorChatForPlayers": false}`)
+	f.sharesSpectatorChat("viewer3")
+	viewers := func(names ...string) []uint64 {
+		var ids []uint64
+		for _, name := range names {
+			ids = append(ids, f.users[name].ID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	heard := func(want []uint64) {
+		t.Helper()
+		for _, name := range []string{"mira", "kart"} {
+			count := payloadOf[protocol.BroadcastViewerCountPayload](t, f.drain(name), protocol.TypeBroadcastViewerCount)
+			if count.MatchID != match.ID || count.ViewerCount != len(want) || !slices.Equal(count.ViewerIDs, want) {
+				t.Fatalf("%s's viewer count is %+v, want %v", name, count, want)
+			}
+			f.h.sendRoomListTo(f.h.clients[f.users[name].ID])
+			list := payloadOf[protocol.RoomListPayload](t, f.drain(name), protocol.TypeRoomList)
+			i := slices.IndexFunc(list.Rooms, func(r protocol.RoomSummary) bool { return r.MatchID == match.ID })
+			if i < 0 || list.Rooms[i].ViewerCount != len(want) || !slices.Equal(list.Rooms[i].ViewerIDs, want) {
+				t.Fatalf("%s's room list is %+v, want %v watching match %d", name, list.Rooms, want, match.ID)
+			}
+		}
+	}
+
+	f.watch("viewer3", match)
+	heard(viewers("viewer", "viewer2", "viewer3"))
+	f.h.broadcasts.spectateStop(f.users["viewer"].ID, match.ID)
+	heard(viewers("viewer2", "viewer3"))
+}
+
+func TestHelloOKSaysWhetherPlayersShareSpectatorChat(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  string // "": no lobby.json store at all
+		want bool
+	}{
+		{"", true},
+		{`{}`, true},
+		{`{"spectatorChatForPlayers": true}`, true},
+		{`{"spectatorChatForPlayers": false}`, false},
+	} {
+		f := newLateJoinFixture(t, 4)
+		if tc.cfg != "" {
+			f.configured(tc.cfg)
+		}
+		c := &Client{hub: f.h, send: make(chan []byte, 64), ip: "192.168.1.20"}
+		hello(t, f.h, c, "mira")
+		env, ok := findEnvelope(drainClient(t, c), protocol.TypeHelloOK)
+		if !ok {
+			t.Fatalf("%s: no HELLO_OK", tc.cfg)
+		}
+		// Off, it's left out, exactly as a lobby from before spectator chat.
+		// The viewer list is offered either way.
+		has := strings.Contains(string(env.Data), `"spectatorChat":true`)
+		if has != tc.want || (!tc.want && strings.Contains(string(env.Data), "spectatorChat")) ||
+			!strings.Contains(string(env.Data), `"viewerList":true`) {
+			t.Fatalf("%s: HELLO_OK is %s", tc.cfg, env.Data)
+		}
+	}
+}
+
+func TestSpectatorChatForPlayersReachesEveryoneOnReload(t *testing.T) {
+	f := newModFixture(t)
+	ace, hi := f.join("Ace", "203.0.113.5")
+	if !hi.SpectatorChat {
+		t.Fatal("HELLO_OK doesn't say players share spectator chat")
+	}
+	bee, _ := f.join("Bee", "203.0.113.6")
+
+	f.setConfig(`{"spectatorChatForPlayers": false}`)
+	for name, c := range map[string]*wsConn{"Ace": ace, "Bee": bee} {
+		envs := c.collect()
+		env, ok := findEnvelope(envs, protocol.TypeSpectatorChatForPlayers)
+		if !ok || string(env.Data) != `{"on":false}` || hasType(envs, protocol.TypeJoinLimitsAllowed) {
+			t.Fatalf("%s got %v (SPECTATOR_CHAT_FOR_PLAYERS %s)", name, types(envs), env.Data)
+		}
+	}
+	if _, cee := f.join("Cee", "203.0.113.7"); cee.SpectatorChat {
+		t.Fatal("HELLO_OK says players share spectator chat while it's off")
+	}
+
+	// A reload that changes something else tells nobody.
+	f.setConfig(`{"spectatorChatForPlayers": false, "roomJoinLimit": 20}`)
+	if envs := ace.collect(); hasType(envs, protocol.TypeSpectatorChatForPlayers) {
+		t.Fatalf("an unrelated reload sent %v", types(envs))
+	}
+
+	// Back on, together with a join limit going off: one message for each.
+	f.setConfig(`{"allowRoomWiredOnly": false}`)
+	envs := ace.collect()
+	if env, ok := findEnvelope(envs, protocol.TypeSpectatorChatForPlayers); !ok || string(env.Data) != `{"on":true}` {
+		t.Fatalf("back on: got %v", types(envs))
+	}
+	if env, ok := findEnvelope(envs, protocol.TypeJoinLimitsAllowed); !ok || string(env.Data) != `{"wiredOnly":false,"maxPing":true}` {
+		t.Fatalf("join limits: got %v", types(envs))
+	}
+}
+
+func TestTurningSpectatorChatOnLeavesOutViewersWhoLoggedInWhileOff(t *testing.T) {
+	f, match, reload := spectatorChatMatchWith(t, `{"spectatorChatForPlayers": false}`)
+	f.loggedInWithoutLive("oldviewer") // told the players can't read this
+	f.watch("oldviewer", match)
+	f.sayOnSpectatorChat("viewer", "off")
+	f.heardOnlyBy("off", match.ID, false, "viewer", "viewer2", "oldviewer")
+
+	reload(`{}`)
+	// It's still told; its client ignores the message.
+	if env, ok := findEnvelope(f.drain("oldviewer"), protocol.TypeSpectatorChatForPlayers); !ok || string(env.Data) != `{"on":true}` {
+		t.Fatalf("oldviewer wasn't sent SPECTATOR_CHAT_FOR_PLAYERS: %s", env.Data)
+	}
+
+	// Its lines still reach the other viewers, and only them.
+	f.sayOnSpectatorChat("oldviewer", "kart keeps rolling in")
+	f.heardOnlyBy("kart keeps rolling in", match.ID, false, "viewer", "viewer2", "oldviewer")
+	f.sayOnSpectatorChatIn("oldviewer", match.ID, "named")
+	f.heardOnlyBy("named", match.ID, false, "viewer", "viewer2", "oldviewer")
+
+	// The viewers on current clients follow the switch, and so do the players.
+	f.sayOnSpectatorChat("viewer", "on")
+	f.heardOnlyBy("on", match.ID, false, "viewer", "viewer2", "oldviewer", "mira", "kart")
+	f.sayOnSpectatorChat("kart", "ty")
+	f.heardOnlyBy("ty", match.ID, true, "viewer", "viewer2", "oldviewer", "mira", "kart")
+}
+
+func TestTurningSpectatorChatOnLeavesOutPlayersWhoLoggedInWhileOff(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	reload := f.configured(`{"spectatorChatForPlayers": false}`)
+	f.sharesSpectatorChat("mira")
+	f.addLocal("mira", "sam")
+	f.loggedInWithoutLive("oldplayer")
+	f.addLocal("oldplayer", "lin")
+	f.sharesSpectatorChat("viewer")
+	match := f.startMatch(4, "mira", "oldplayer")
+	if len(match.Players) != 4 {
+		t.Fatalf("the local players aren't playing: %d players", len(match.Players))
+	}
+	f.broadcasting(match)
+	f.watch("viewer", match)
+	reload(`{}`)
+	for name := range f.users {
+		f.drain(name)
+	}
+
+	// mira's PC follows the switch; oldplayer's still says it's off.
+	f.sayOnSpectatorChat("viewer", "hello")
+	f.heardOnlyBy("hello", match.ID, false, "viewer", "mira")
+	f.sayOnSpectatorChat("mira", "hi")
+	f.heardOnlyBy("hi", match.ID, true, "viewer", "mira")
+	f.sayOnSpectatorChat("oldplayer", "from a PC that was told it's off")
+	f.heardOnlyBy("from a PC that was told it's off", 0, false)
+	f.sayOnSpectatorChatIn("oldplayer", match.ID, "named")
+	f.heardOnlyBy("named", 0, false)
+
+	// Local players go by their owner's connection.
+	for name, want := range map[string]bool{"mira": true, "sam": true, "oldplayer": false, "lin": false} {
+		if got := f.h.sharesSpectatorChat(f.users[name]); got != want {
+			t.Fatalf("%s shares spectator chat: %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestSpectatorChatComesBackForOldClientsThatLoggedInWhileOn(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	reload := f.configured(`{}`)
+	f.sharesSpectatorChat("mira")
+	f.loggedInWithoutLive("kart")
+	f.loggedInWithoutLive("oldviewer")
+	f.sharesSpectatorChat("viewer")
+	match := f.startMatch(2, "mira", "kart")
+	f.broadcasting(match)
+	f.watch("viewer", match)
+	f.watch("oldviewer", match)
+	everyone := []string{"viewer", "oldviewer", "mira", "kart"}
+
+	f.sayOnSpectatorChat("oldviewer", "one")
+	f.heardOnlyBy("one", match.ID, false, everyone...)
+
+	// Off is off for every connection, whatever it was told.
+	reload(`{"spectatorChatForPlayers": false}`)
+	f.sayOnSpectatorChat("oldviewer", "two")
+	f.heardOnlyBy("two", match.ID, false, "viewer", "oldviewer")
+	f.sayOnSpectatorChat("kart", "three")
+	f.heardOnlyBy("three", 0, false)
+
+	// Back on, they share again: their clients never stopped saying the
+	// players read along.
+	reload(`{}`)
+	f.sayOnSpectatorChat("oldviewer", "four")
+	f.heardOnlyBy("four", match.ID, false, everyone...)
+	f.sayOnSpectatorChat("kart", "five")
+	f.heardOnlyBy("five", match.ID, true, everyone...)
+}
+
+func TestHelloSpectatorChatLiveFollowsTheSwitch(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	reload := f.configured(`{"spectatorChatForPlayers": false}`)
+	ip := 20
+	login := func(name string, fields map[string]any) *state.User {
+		t.Helper()
+		fields["username"], fields["clientVersion"] = name, "vdev-test"
+		raw, _ := json.Marshal(fields)
+		ip++
+		c := &Client{hub: f.h, send: make(chan []byte, 64), ip: fmt.Sprintf("192.168.1.%d", ip)}
+		if err := f.h.handleHello(c, protocol.Envelope{Type: protocol.TypeHello, Data: raw}); err != nil {
+			t.Fatalf("HELLO %s: %v", name, err)
+		}
+		return c.user
+	}
+	live := func() map[string]any { return map[string]any{"spectatorChat": true, "spectatorChatLive": true} }
+	old := func() map[string]any { return map[string]any{"spectatorChat": true} }
+	users := map[string]*state.User{
+		"liveWhileOff": login("liveWhileOff", live()),
+		"oldWhileOff":  login("oldWhileOff", old()),
+		"liveOnly":     login("liveOnly", map[string]any{"spectatorChatLive": true}),
+	}
+	reload(`{}`)
+	users["liveWhileOn"] = login("liveWhileOn", live())
+	users["oldWhileOn"] = login("oldWhileOn", old())
+
+	check := func(when string, want map[string]bool) {
+		t.Helper()
+		for name, u := range users {
+			if got := f.h.sharesSpectatorChat(u); got != want[name] {
+				t.Fatalf("%s: %s shares spectator chat: %v, want %v", when, name, got, want[name])
+			}
+		}
+	}
+	on := map[string]bool{"liveWhileOff": true, "liveWhileOn": true, "oldWhileOn": true}
+	check("on", on)
+	reload(`{"spectatorChatForPlayers": false}`)
+	check("off", nil)
+	reload(`{}`)
+	check("on again", on)
 }
 
 func TestLocalPlayersAddedLaterShareTheFlag(t *testing.T) {

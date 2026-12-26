@@ -303,10 +303,11 @@ func (h *Hub) quickMatchAttempt(searcher *state.User) {
 	}
 
 	h.state.AddRoom(room)
+	h.noteRoomActivity(room)
 	h.logRoomCreated(room, "Quick match")
 
 	// Send ROOM_JOIN_OK to both so their UIs switch into the in-room view.
-	payload := roomStatePayload(room)
+	payload := h.roomState(room)
 	if hostClient := h.getClient(hostUser.ID); hostClient != nil {
 		hostClient.sendEnvelope(protocol.TypeRoomJoinOK, "", payload)
 	}

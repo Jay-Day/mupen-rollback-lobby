@@ -165,6 +165,83 @@ func TestOnePairPerSixHoursFirstWins(t *testing.T) {
 	}
 }
 
+func TestNetwork(t *testing.T) {
+	for in, want := range map[string]string{
+		"198.51.100.7":              "198.51.100.7",
+		"::ffff:198.51.100.7":       "198.51.100.7",
+		"2001:db8:1:2:a:b:c:d":      "2001:db8:1:2::/64",
+		"2001:db8:1:2::1":           "2001:db8:1:2::/64",
+		"2001:db8:1:3::1":           "2001:db8:1:3::/64",
+		"fe80::1%eth0":              "fe80::/64",
+		"":                          "",
+		"somewhere":                 "",
+		"198.51.100.7:27888":        "",
+		"2001:0DB8:0001:0002:0::0a": "2001:db8:1:2::/64",
+	} {
+		if got := Network(in); got != want {
+			t.Errorf("Network(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestIPv6CountsAsItsNetwork(t *testing.T) {
+	s, clk := newTestStore(t, "")
+	add := func(a, b string) bool {
+		smp := Sample{AddrA: a, AddrB: b, BucketA: "US:us-east", BucketB: "BR", RTTMs: 100}
+		would := s.WouldAdd(smp)
+		if kept := s.Add(smp); kept != would {
+			t.Fatalf("%s-%s: WouldAdd %v, Add %v", a, b, would, kept)
+		}
+		return would
+	}
+	if add("2001:db8:1:2::10", "2001:db8:1:2:aaaa:bbbb:cccc:dddd") {
+		t.Fatal("two PCs in one /64 were kept")
+	}
+	if !add("2001:db8:1:2::10", "2001:db8:9:9::1") {
+		t.Fatal("two /64s refused")
+	}
+	// The same homes with new privacy addresses, either way round.
+	if add("2001:db8:1:2:1234::1", "2001:db8:9:9::1") || add("2001:db8:9:9:5678::2", "2001:db8:1:2:4321::3") {
+		t.Fatal("a new privacy address counted as a new pair")
+	}
+	if !add("2001:db8:1:3::10", "2001:db8:9:9::1") {
+		t.Fatal("a neighboring /64 refused")
+	}
+	// IPv4 counts whole, also written as IPv6.
+	if !add("198.51.100.1", "198.51.100.2") || !add("198.51.100.1", "198.51.100.3") {
+		t.Fatal("IPv4 neighbors refused")
+	}
+	if add("::ffff:198.51.100.1", "198.51.100.1") || add("::ffff:198.51.100.1", "198.51.100.2") {
+		t.Fatal("an IPv4-mapped address counted as another address")
+	}
+	// Back after the window, a home is still the same pair.
+	clk.advance(DedupeWindow)
+	if !add("2001:db8:1:2:ffff::1", "2001:db8:9:9::7") {
+		t.Fatal("refused after the window")
+	}
+	tags := map[uint32]bool{}
+	for _, e := range s.cells[makeKey("US:us-east", "BR")] {
+		tags[e.tag] = true
+	}
+	if len(tags) != 4 {
+		t.Fatalf("%d distinct pairs, want 4", len(tags))
+	}
+}
+
+func TestWouldAddFilesNothing(t *testing.T) {
+	s, _ := newTestStore(t, "")
+	smp := pair(1, "US:us-east", "BR", 100)
+	if !s.WouldAdd(smp) || !s.WouldAdd(smp) {
+		t.Fatal("a sample that would be kept was refused")
+	}
+	if _, n := s.Counts(); n != 0 {
+		t.Fatalf("asking filed %d samples", n)
+	}
+	if !s.Add(smp) || s.WouldAdd(smp) {
+		t.Fatal("WouldAdd disagrees with Add")
+	}
+}
+
 func TestInvalidSamplesAreRefused(t *testing.T) {
 	s, _ := newTestStore(t, "")
 	good := pair(1, "US:us-east", "BR", 100)
@@ -177,6 +254,7 @@ func TestInvalidSamplesAreRefused(t *testing.T) {
 		"no address":   func(x *Sample) { x.AddrB = "" },
 		"same address": func(x *Sample) { x.AddrB = x.AddrA },
 		"negative rtt": func(x *Sample) { x.RTTMs = -5 },
+		"bad address":  func(x *Sample) { x.AddrA = "somewhere" },
 	} {
 		smp := good
 		bad(&smp)
@@ -229,6 +307,66 @@ func TestBackbone(t *testing.T) {
 	// backbones 70, 80, 0, 80, 70: median 70
 	if !c.HasBackbone || c.BackboneMs != 70 || c.N != 6 {
 		t.Fatalf("cell %+v, want backbone 70 of 6", c)
+	}
+}
+
+func TestBackboneNeedsThreePairs(t *testing.T) {
+	s, clk := newTestStore(t, "")
+	add := func(i, rtt, lastMile int) {
+		t.Helper()
+		smp := pair(i, "GB", "US:us-east", rtt)
+		smp.LastMileA, smp.LastMileB = lastMile, lastMile
+		if !s.Add(smp) {
+			t.Fatalf("pair %d refused", i)
+		}
+	}
+	// The cell has 4 pairs, but only two of them know their last miles.
+	add(3, 100, 0)
+	add(4, 100, 0)
+	for round := 0; round < 3; round++ {
+		add(1, 100, 10)
+		add(2, 100, 10)
+		clk.advance(DedupeWindow)
+	}
+	c, ok := find(tableAfter(s, clk), "GB", "US:us-east")
+	if !ok || c.N != 8 || c.HasBackbone {
+		t.Fatalf("cell %+v (%v), want 8 samples and no backbone from 2 pairs", c, ok)
+	}
+	add(3, 100, 10)
+	c, _ = find(tableAfter(s, clk), "GB", "US:us-east")
+	if !c.HasBackbone || c.BackboneMs != 80 {
+		t.Fatalf("cell %+v, want backbone 80 from the third pair", c)
+	}
+}
+
+func TestOnePairDoesNotDominateACell(t *testing.T) {
+	s, clk := newTestStore(t, "")
+	add := func(i, rtt int) {
+		t.Helper()
+		smp := pair(i, "JP", "US:us-west", rtt)
+		smp.LastMileA, smp.LastMileB = 5, 5
+		if !s.Add(smp) {
+			t.Fatalf("pair %d refused", i)
+		}
+	}
+	// One pair plays all day, every day, over a bad link.
+	for i := 0; i < 20; i++ {
+		add(1, 400)
+		clk.advance(DedupeWindow)
+	}
+	add(2, 110)
+	add(3, 120)
+	c, ok := find(tableAfter(s, clk), "JP", "US:us-west")
+	if !ok || c.N != 22 || c.Ms != 120 || !c.HasBackbone || c.BackboneMs != 110 {
+		t.Fatalf("cell %+v (%v), want ms 120 and backbone 110 of 22", c, ok)
+	}
+	// More from it moves nothing.
+	for i := 0; i < 20; i++ {
+		add(1, 400)
+		clk.advance(DedupeWindow)
+	}
+	if c, _ = find(tableAfter(s, clk), "JP", "US:us-west"); c.N != 42 || c.Ms != 120 || c.BackboneMs != 110 {
+		t.Fatalf("cell %+v, want it unmoved", c)
 	}
 }
 
@@ -343,7 +481,8 @@ func TestPersistenceRoundTrip(t *testing.T) {
 		t.Fatal("refused after the restart")
 	}
 	c, ok := find(r.Table(), "MX:us-central", "US:us-central")
-	if !ok || c.N != 5 || c.Ms != 53 {
+	// Pair 1's median is 56 (51 and 60), beside 52, 53 and 54.
+	if !ok || c.N != 5 || c.Ms != 54 {
 		t.Fatalf("cell after reload %+v (%v)", c, ok)
 	}
 	r.mu.Lock()

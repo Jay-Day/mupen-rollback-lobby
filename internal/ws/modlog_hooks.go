@@ -24,7 +24,7 @@ func (h *Hub) logRoomCreated(room *state.Room, kind string) {
 		e.Name = room.Host.Username
 		e.IP = room.Host.PublicIP
 	}
-	where := fmt.Sprintf("%q (%s)", room.Name, room.RomName)
+	where := fmt.Sprintf("%q (%s)", room.GetName(), room.RomName)
 	if kind == "" {
 		e.Text = e.Name + " created room " + where
 		if room.Password != "" {
@@ -36,6 +36,15 @@ func (h *Hub) logRoomCreated(room *state.Room, kind string) {
 	h.modlog.Event(e)
 }
 
+// logRoomRenamed records the host renaming the room.
+func (h *Hub) logRoomRenamed(room *state.Room, by *state.User, from, to string) {
+	if h.modlog == nil {
+		return
+	}
+	h.modlog.Event(modlog.Event{Type: modlog.EventRoomRenamed, RoomID: room.ID, Name: by.Username, IP: by.PublicIP,
+		Text: fmt.Sprintf("%s renamed the room from %q to %q", by.Username, from, to)})
+}
+
 func (h *Hub) logRoomJoined(room *state.Room, u *state.User, ip string) {
 	if h.modlog == nil {
 		return
@@ -44,10 +53,10 @@ func (h *Hub) logRoomJoined(room *state.Room, u *state.User, ip string) {
 		Text: u.Username + " joined the room"})
 }
 
-// logRoomLeft records u leaving. Kicks and moderator closes have their own
-// lines.
+// logRoomLeft records u leaving. Kicks, moderator closes and idle closes have
+// their own lines.
 func (h *Hub) logRoomLeft(room *state.Room, u *state.User, reason string) {
-	if h.modlog == nil || reason == "kicked" || reason == "admin_closed" {
+	if h.modlog == nil || reason == "kicked" || reason == "admin_closed" || reason == "idle" {
 		return
 	}
 	text := " left the room"
@@ -67,7 +76,7 @@ func (h *Hub) logGameStarted(room *state.Room, match *state.Match) {
 	if h.modlog == nil {
 		return
 	}
-	g := modlog.Game{MatchID: match.ID, RoomID: room.ID, RoomName: room.Name, Game: room.RomName, RomMD5: room.RomMD5}
+	g := modlog.Game{MatchID: match.ID, RoomID: room.ID, RoomName: room.GetName(), Game: room.RomName, RomMD5: room.RomMD5}
 	for _, u := range match.Players {
 		g.Players = append(g.Players, logPlayer(u, seatSlotOf(room, u)))
 	}
@@ -90,6 +99,8 @@ func gameEndReason(room *state.Room, reason string) string {
 		return modlog.EndHostLeft
 	case "admin_closed":
 		return modlog.EndModerator
+	case "idle":
+		return modlog.EndIdle
 	}
 	return reason
 }
@@ -102,6 +113,8 @@ func roomClosedText(reason string) string {
 		return "the host disconnected"
 	case "admin_closed":
 		return "closed by a moderator"
+	case "idle":
+		return "closed by the lobby for sitting idle"
 	}
 	return reason
 }
