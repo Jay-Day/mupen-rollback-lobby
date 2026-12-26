@@ -24,7 +24,7 @@ func (h *Hub) logRoomCreated(room *state.Room, kind string) {
 		e.Name = room.Host.Username
 		e.IP = room.Host.PublicIP
 	}
-	where := fmt.Sprintf("%q (%s)", room.Name, room.RomName)
+	where := fmt.Sprintf("%q (%s)", room.GetName(), room.RomName)
 	if kind == "" {
 		e.Text = e.Name + " created room " + where
 		if room.Password != "" {
@@ -76,7 +76,7 @@ func (h *Hub) logGameStarted(room *state.Room, match *state.Match) {
 	if h.modlog == nil {
 		return
 	}
-	g := modlog.Game{MatchID: match.ID, RoomID: room.ID, RoomName: room.Name, Game: room.RomName, RomMD5: room.RomMD5}
+	g := modlog.Game{MatchID: match.ID, RoomID: room.ID, RoomName: room.GetName(), Game: room.RomName, RomMD5: room.RomMD5}
 	for _, u := range match.Players {
 		g.Players = append(g.Players, logPlayer(u, seatSlotOf(room, u)))
 	}

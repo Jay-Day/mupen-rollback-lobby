@@ -19,7 +19,7 @@ const (
 	ActionRoomJoin    ActionKind = "room_join"    // ROOM_JOIN, QUICK_MATCH_JOIN
 	ActionSpectate    ActionKind = "spectate"     // SPECTATE_START
 	ActionRoomUpdate  ActionKind = "room_update"  // room settings and seat swaps (room-scoped)
-	ActionLobbyUpdate ActionKind = "lobby_update" // other lobby-wide fan-out: away toggles, kicks, ...
+	ActionLobbyUpdate ActionKind = "lobby_update" // other lobby-wide fan-out: away toggles, kicks, room renames, ...
 )
 
 // Rate allows Count requests per sliding Window. Count or Window <= 0 makes

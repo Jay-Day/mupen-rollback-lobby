@@ -696,8 +696,10 @@ func roomRenamable(r *state.Room) bool {
 
 // handleRoomUpdateName renames the room. Host-only, in any state, like the
 // join limits: the name is no part of a match. It's cleaned and filtered as
-// at ROOM_CREATE; a name that's refused leaves the room as it was, and the
-// host is sent the room again so its field goes back to the name.
+// at ROOM_CREATE, and like lobby chat a muted host can't send one; a name
+// that's refused leaves the room as it was, and the host is sent the room
+// again so its field goes back to the name. The whole lobby sees the name, so
+// a change spends lobby_update, not room_update.
 func (h *Hub) handleRoomUpdateName(c *Client, env protocol.Envelope) {
 	var req protocol.RoomUpdateNameRequest
 	if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -714,11 +716,21 @@ func (h *Hub) handleRoomUpdateName(c *Client, env protocol.Envelope) {
 	if !roomRenamable(room) {
 		return
 	}
-	if ok, retry := h.allowAction(c, ratelimit.ActionRoomUpdate); !ok {
-		h.refuseRoomUpdate(c, room, retry)
+	name, old := cleanRoomName(req.Name), room.GetName()
+	if name == old {
 		return
 	}
-	name := cleanRoomName(req.Name)
+	if ok, retry := h.allowAction(c, ratelimit.ActionLobbyUpdate); !ok {
+		h.refuseRoomRename(c, room, retry)
+		return
+	}
+	if h.mod != nil && !h.activeModerator(c) {
+		if s, muted := h.mod.IsMuted(c.ip); muted {
+			c.sendEnvelope(protocol.TypeRoomState, "", roomStatePayload(room))
+			c.notice("warn", "You are muted"+untilSuffix(s.Until)+".")
+			return
+		}
+	}
 	if name == "" || h.roomNameBlocked(c, name) {
 		c.sendEnvelope(protocol.TypeRoomState, "", roomStatePayload(room))
 		if name != "" {
@@ -726,7 +738,6 @@ func (h *Hub) handleRoomUpdateName(c *Client, env protocol.Envelope) {
 		}
 		return
 	}
-	_, _, old, _, _, _ := room.Snapshot()
 	if !room.SetName(name) {
 		return
 	}
@@ -735,11 +746,13 @@ func (h *Hub) handleRoomUpdateName(c *Client, env protocol.Envelope) {
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
 	// Everyone in it is shown in the room by its name.
+	users := make([]*state.User, 0, len(room.Players))
 	for _, seat := range room.Players {
 		if seat.User != nil {
-			h.broadcastPresenceUpdated(seat.User)
+			users = append(users, seat.User)
 		}
 	}
+	h.broadcastPresenceUpdated(users...)
 }
 
 // Save data limits, matching the client's: the cartridge saves a match can
@@ -1344,8 +1357,9 @@ func (h *Hub) removeUserFromRoom(u *state.User, room *state.Room, reason string)
 		}
 		h.state.RemoveRoom(room.ID)
 		h.logRoomLeft(room, u, reason)
-		h.modlog.RoomClosed(room.ID, room.Name, gameEndReason(room, reason),
-			"Room \""+room.Name+"\" closed: "+roomClosedText(reason))
+		name := room.GetName()
+		h.modlog.RoomClosed(room.ID, name, gameEndReason(room, reason),
+			"Room \""+name+"\" closed: "+roomClosedText(reason))
 	} else {
 		h.logRoomLeft(room, u, reason)
 		// Otherwise the room still exists; push updated state to remaining members.
@@ -1654,7 +1668,7 @@ func (h *Hub) broadcastToRoom(room *state.Room, msgType string, data any) {
 func roomStatePayload(r *state.Room) protocol.RoomStatePayload {
 	out := protocol.RoomStatePayload{
 		ID:                r.ID,
-		Name:              r.Name,
+		Name:              r.GetName(),
 		MaxPlayers:        r.MaxPlayers,
 		Delay:             r.Delay,
 		Prediction:        r.Prediction,
@@ -1737,9 +1751,11 @@ func (c *Client) sendRoomCreateFail(id, reason string) {
 	c.sendEnvelope(protocol.TypeRoomCreateFail, id, protocol.RoomJoinFailPayload{Reason: reason})
 }
 
-// broadcastPresenceUpdated emits a PRESENCE_DELTA with the user in "updated".
-func (h *Hub) broadcastPresenceUpdated(u *state.User) {
-	h.broadcastToAll(protocol.TypePresenceDelta, protocol.PresenceDeltaPayload{
-		Updated: []protocol.PresenceUser{h.presenceUserFromState(u)},
-	}, 0)
+// broadcastPresenceUpdated emits one PRESENCE_DELTA with the users in "updated".
+func (h *Hub) broadcastPresenceUpdated(users ...*state.User) {
+	updated := make([]protocol.PresenceUser, 0, len(users))
+	for _, u := range users {
+		updated = append(updated, h.presenceUserFromState(u))
+	}
+	h.broadcastToAll(protocol.TypePresenceDelta, protocol.PresenceDeltaPayload{Updated: updated}, 0)
 }

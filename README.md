@@ -143,7 +143,7 @@ second however many players cause changes.
 | `matchStart` | Start, and adding a player to a running game | 10 per minute |
 | `spectate` | Opening a live replay (each sends the viewer megabytes) | 10 per minute |
 | `roomUpdate` | Delay, prediction, live replay, late join and save data settings, seat swaps (seen only by the room) | 40 per 10 seconds |
-| `lobbyUpdate` | Going away and coming back, removing a player from a room, asking for the chat history | 30 per minute |
+| `lobbyUpdate` | Going away and coming back, removing a player from a room, renaming a room, asking for the chat history | 30 per minute |
 
 A match's live replay can start once (clients only ever ask once, when the
 match begins).
@@ -170,7 +170,7 @@ wait in seconds:
 | --- | --- |
 | Create Room | "Couldn't create room": "You're creating rooms too fast. Try again in 42 seconds." On 0.9.13-0.9.16 the Create Room window then stays on "Creating room..." until they press Cancel, as it does for any refused room. |
 | Joining a room | "Couldn't join room": "You're joining rooms too fast. Try again in 20 seconds." |
-| Start, a Quick Match search, a room setting, removing a player | A line in the room and lobby chat. A refused setting snaps back to the room's. |
+| Start, a Quick Match search, a room setting, renaming a room, removing a player | A line in the room and lobby chat. A refused setting or name snaps back to the room's. |
 | Watching a live replay | "Couldn't watch: You're opening live replays too fast. Try again in 40 seconds." |
 | Adding a player to a running game | "Couldn't add *name*: something went wrong (you're adding players too fast; try again in 30 seconds)." |
 | Going away or coming back | Nothing; the change shows up a heartbeat later. |
@@ -303,7 +303,7 @@ and `grep`; how far back it goes is journald's retention.
 | --- | --- |
 | `hello accepted`, `connection opened` | A connection: name, user id, IP, then client version and country |
 | `chat` | Every lobby, room and spectator chat line, with the sender's name, id and IP; a line the filter, a mute or the flood limit stopped also has `blocked` |
-| `lobby event` | Rooms created, joined, left, kicked from and closed, with names and IPs |
+| `lobby event` | Rooms created, renamed, joined, left, kicked from and closed, with names and IPs |
 | `game event` | Games started (every player with their IP), late joins, players leaving, failed connections and how each game ended |
 | `moderator action` | Every moderator action from the lobby, and the server's automatic bans |
 

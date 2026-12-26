@@ -472,8 +472,8 @@ type RoomUpdateMaxPlayersRequest struct {
 }
 
 // RoomUpdateNameRequest renames the room. Host-only, in any state. The name
-// is cleaned, clipped and filtered as at ROOM_CREATE; one that's refused
-// leaves the room's name as it was.
+// is cleaned, clipped and filtered as at ROOM_CREATE, and a muted host can't
+// change it; one that's refused leaves the room's name as it was.
 type RoomUpdateNameRequest struct {
 	Name string `json:"name"`
 }
