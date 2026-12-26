@@ -132,6 +132,7 @@ var kindNames = map[ratelimit.ActionKind]string{
 	ratelimit.ActionSpectate:    "opening live replays",
 	ratelimit.ActionRoomUpdate:  "changing room settings",
 	ratelimit.ActionLobbyUpdate: "lobby updates",
+	ratelimit.ActionPingReport:  "ping reports",
 }
 
 func kindName(k ratelimit.ActionKind) string {
@@ -209,7 +210,7 @@ type RateLimitReport struct {
 // rateLimitKinds is the report's order.
 var rateLimitKinds = []ratelimit.ActionKind{
 	ratelimit.ActionRoomCreate, ratelimit.ActionRoomJoin, ratelimit.ActionMatchStart,
-	ratelimit.ActionSpectate, ratelimit.ActionRoomUpdate, ratelimit.ActionLobbyUpdate,
+	ratelimit.ActionSpectate, ratelimit.ActionRoomUpdate, ratelimit.ActionLobbyUpdate, ratelimit.ActionPingReport,
 }
 
 // RateLimitReport is the moderators' view of the request limits.

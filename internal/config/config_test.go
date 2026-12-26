@@ -295,6 +295,124 @@ func TestRateLimitSettingsRejected(t *testing.T) {
 	}
 }
 
+func TestPingReportLimitSettings(t *testing.T) {
+	if r := Defaults().ActionLimits().Rates[ratelimit.ActionPingReport]; r.Count != 30 || r.Window != time.Minute {
+		t.Fatalf("default ping_report = %+v", r)
+	}
+	s, unknown, err := Parse([]byte(`{"pingReportLimit": 0, "pingReportWindowSeconds": 120}`))
+	if err != nil || len(unknown) != 0 {
+		t.Fatalf("parse: %v %v", err, unknown)
+	}
+	if r := s.ActionLimits().Rates[ratelimit.ActionPingReport]; r.Count != 0 || r.Window != 2*time.Minute {
+		t.Fatalf("ping_report = %+v", r)
+	}
+	for _, data := range []string{`{"pingReportLimit": -1}`, `{"pingReportLimit": 1001}`, `{"pingReportWindowSeconds": 0}`} {
+		if _, _, err := Parse([]byte(data)); err == nil {
+			t.Errorf("Parse(%s) accepted it", data)
+		}
+	}
+}
+
+func TestLastMileProbes(t *testing.T) {
+	d := Defaults()
+	if len(d.LastMileProbes) != 1 || d.LastMileProbes[0] != "stun.cloudflare.com:3478" {
+		t.Fatalf("default probes %v", d.LastMileProbes)
+	}
+	if s, _, _ := Parse([]byte(`{}`)); len(s.LastMileProbes) != 1 {
+		t.Fatalf("a file without the key lost the default: %v", s.LastMileProbes)
+	}
+	s, unknown, err := Parse([]byte(`{"lastMileProbes": [" stun.example.com:3478", "198.51.100.7:19302", "[2001:db8::1]:3478"]}`))
+	if err != nil || len(unknown) != 0 {
+		t.Fatalf("parse: %v %v", err, unknown)
+	}
+	want := []string{"stun.example.com:3478", "198.51.100.7:19302", "[2001:db8::1]:3478"}
+	if !reflect.DeepEqual(s.LastMileProbes, want) {
+		t.Fatalf("probes %v, want %v", s.LastMileProbes, want)
+	}
+	// an empty list or null turns the feature off
+	for _, data := range []string{`{"lastMileProbes": []}`, `{"lastMileProbes": null}`} {
+		s, _, err := Parse([]byte(data))
+		if err != nil || s.LastMileProbes == nil || len(s.LastMileProbes) != 0 {
+			t.Fatalf("Parse(%s) = %#v, %v", data, s.LastMileProbes, err)
+		}
+	}
+	for _, data := range []string{
+		`{"lastMileProbes": ["stun.example.com"]}`,
+		`{"lastMileProbes": ["stun.example.com:0"]}`,
+		`{"lastMileProbes": ["stun.example.com:65536"]}`,
+		`{"lastMileProbes": [":3478"]}`,
+		`{"lastMileProbes": ["stun example.com:3478"]}`,
+		`{"lastMileProbes": ["-bad.example.com:3478"]}`,
+		`{"lastMileProbes": "stun.example.com:3478"}`,
+		`{"lastMileProbes": ["a:1","a:1","a:1","a:1","a:1","a:1","a:1","a:1","a:1"]}`,
+	} {
+		if _, _, err := Parse([]byte(data)); err == nil {
+			t.Errorf("Parse(%s) accepted it", data)
+		}
+	}
+	// a reload logs the change as a list
+	off, _, _ := Parse([]byte(`{"lastMileProbes": []}`))
+	changes := diff(Defaults(), off)
+	if len(changes) != 2 || changes[0] != "lastMileProbes" || changes[1] != `[] (was ["stun.cloudflare.com:3478"])` {
+		t.Fatalf("changes logged as %v", changes)
+	}
+}
+
+func TestGeoOverrides(t *testing.T) {
+	if d := Defaults(); len(d.GeoOverrides) != 0 || len(d.CountryOverrides()) != 0 {
+		t.Fatal("geoOverrides should ship empty")
+	}
+	s, unknown, err := Parse([]byte(`{"geoOverrides": [
+		{"cidr": "203.0.113.0/24", "country": "do"},
+		{"cidr": "not a network", "country": "PR"},
+		{"cidr": "2001:db8::/32", "country": "JM"},
+		{"cidr": "198.51.100.0/24", "country": "Jamaica"}
+	]}`))
+	if err != nil || len(unknown) != 0 {
+		t.Fatalf("a bad entry failed the file: %v %v", err, unknown)
+	}
+	ov := s.CountryOverrides()
+	if len(ov) != 2 || ov[0].Country != "DO" || ov[1].Country != "JM" {
+		t.Fatalf("parsed overrides %+v, want DO and JM", ov)
+	}
+	if cc, ok := ov.Lookup("203.0.113.9"); !ok || cc != "DO" {
+		t.Fatalf("lookup = %q %v", cc, ok)
+	}
+	if s, _, err := Parse([]byte(`{"geoOverrides": null}`)); err != nil || s.GeoOverrides == nil || len(s.CountryOverrides()) != 0 {
+		t.Fatalf("null: %+v %v", s, err)
+	}
+	if _, _, err := Parse([]byte(`{"geoOverrides": {"cidr": "203.0.113.0/24"}}`)); err == nil {
+		t.Fatal("an object instead of a list was accepted")
+	}
+}
+
+func TestStoreReloadsPingSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lobby.json")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, `{"lastMileProbes": ["stun.example.com:3478"], "geoOverrides": [{"cidr": "203.0.113.0/24", "country": "DO"}]}`)
+	st.Reload()
+	if got := st.Get(); len(got.LastMileProbes) != 1 || got.LastMileProbes[0] != "stun.example.com:3478" ||
+		len(got.CountryOverrides()) != 1 {
+		t.Fatalf("after reload: %+v", got)
+	}
+	// a bad probe keeps the previous settings, overrides included
+	write(t, path, `{"lastMileProbes": ["nope"], "geoOverrides": []}`)
+	st.Reload()
+	if len(st.Get().CountryOverrides()) != 1 {
+		t.Fatal("an invalid file replaced the overrides")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	st.Reload()
+	if got := st.Get(); len(got.CountryOverrides()) != 0 || got.LastMileProbes[0] != DefaultLastMileProbe {
+		t.Fatalf("after delete: %+v", got)
+	}
+}
+
 func TestAdminLoginSettings(t *testing.T) {
 	d := Defaults()
 	if n, ban := d.AdminLoginPolicy(); n != 5 || ban != 0 {

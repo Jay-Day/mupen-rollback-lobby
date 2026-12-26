@@ -11,11 +11,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/jay-day/rmgk-lobby/internal/geo"
 	"github.com/jay-day/rmgk-lobby/internal/ratelimit"
 )
 
@@ -70,6 +75,8 @@ type Settings struct {
 	RoomUpdateWindowSeconds  int `json:"roomUpdateWindowSeconds"`
 	LobbyUpdateLimit         int `json:"lobbyUpdateLimit"`
 	LobbyUpdateWindowSeconds int `json:"lobbyUpdateWindowSeconds"`
+	PingReportLimit          int `json:"pingReportLimit"`
+	PingReportWindowSeconds  int `json:"pingReportWindowSeconds"`
 
 	// Every refused request is a strike: AbuseBanStrikes of them within
 	// AbuseBanWindowSeconds ban the IP for AbuseBanSeconds (0 strikes turns
@@ -97,8 +104,27 @@ type Settings struct {
 	// cloud servers; scripted floods do.
 	BlockAWS bool `json:"blockAWS"`
 
+	// STUN endpoints ("host:port") that clients time to learn their own
+	// access latency (their "last mile"), sent in HELLO_OK. Anycast endpoints
+	// answer from the nearest site, so the round trip is about the player's
+	// own line, wherever their opponent is. Empty turns the feature off.
+	LastMileProbes []string `json:"lastMileProbes"`
+
+	// Networks the IP database places in the wrong country, pinned to the
+	// right one. Consulted before the database at login. Entries that don't
+	// parse are logged and skipped.
+	GeoOverrides []GeoOverride `json:"geoOverrides"`
+
 	minClient    ReleaseVersion
 	actionLimits ratelimit.ActionLimits // built from the keys above; read only
+	geoOverrides geo.Overrides          // GeoOverrides, parsed; read only
+}
+
+// GeoOverride is one geoOverrides entry: addresses in CIDR (IPv4 or IPv6)
+// count as being in Country (ISO 3166-1 alpha-2).
+type GeoOverride struct {
+	CIDR    string `json:"cidr"`
+	Country string `json:"country"`
 }
 
 // Bounds for the request limits.
@@ -123,6 +149,16 @@ const (
 	MaxAdminLoginMaxFailures = 1000
 	MaxAdminLoginBanSeconds  = 10 * 365 * 24 * 3600 // about 10 years; 0 is permanent
 )
+
+// Bounds for the ping estimate inputs.
+const (
+	MaxLastMileProbes      = 8
+	MaxLastMileProbeLength = 253 + len(":65535") // a DNS name and a port
+	MaxGeoOverrides        = 1000
+)
+
+// DefaultLastMileProbe is Cloudflare's anycast STUN service.
+const DefaultLastMileProbe = "stun.cloudflare.com:3478"
 
 // Defaults returns the settings used when the file is missing.
 func Defaults() *Settings {
@@ -150,6 +186,8 @@ func Defaults() *Settings {
 		RoomUpdateWindowSeconds:   window(ratelimit.ActionRoomUpdate),
 		LobbyUpdateLimit:          count(ratelimit.ActionLobbyUpdate),
 		LobbyUpdateWindowSeconds:  window(ratelimit.ActionLobbyUpdate),
+		PingReportLimit:           count(ratelimit.ActionPingReport),
+		PingReportWindowSeconds:   window(ratelimit.ActionPingReport),
 		AbuseBanStrikes:           actions.BanStrikes,
 		AbuseBanWindowSeconds:     int(actions.BanWindow / time.Second),
 		AbuseBanSeconds:           int(actions.BanDuration / time.Second),
@@ -158,6 +196,8 @@ func Defaults() *Settings {
 		AdminLoginMaxFailures:     5,
 		AdminLoginBanSeconds:      0,
 		BlockAWS:                  true,
+		LastMileProbes:            []string{DefaultLastMileProbe},
+		GeoOverrides:              []GeoOverride{},
 	}
 	s.minClient, _ = ParseReleaseVersion(s.MinClientVersion)
 	s.actionLimits = s.buildActionLimits()
@@ -177,6 +217,7 @@ func (s *Settings) buildActionLimits() ratelimit.ActionLimits {
 			ratelimit.ActionSpectate:    rate(s.SpectateLimit, s.SpectateWindowSeconds),
 			ratelimit.ActionRoomUpdate:  rate(s.RoomUpdateLimit, s.RoomUpdateWindowSeconds),
 			ratelimit.ActionLobbyUpdate: rate(s.LobbyUpdateLimit, s.LobbyUpdateWindowSeconds),
+			ratelimit.ActionPingReport:  rate(s.PingReportLimit, s.PingReportWindowSeconds),
 		},
 		BanStrikes:  s.AbuseBanStrikes,
 		BanWindow:   time.Duration(s.AbuseBanWindowSeconds) * time.Second,
@@ -247,12 +288,14 @@ func (s *Settings) validate() error {
 		{"spectateLimit", s.SpectateLimit, 0, MaxActionLimit, " (0 lifts the limit)"},
 		{"roomUpdateLimit", s.RoomUpdateLimit, 0, MaxActionLimit, " (0 lifts the limit)"},
 		{"lobbyUpdateLimit", s.LobbyUpdateLimit, 0, MaxActionLimit, " (0 lifts the limit)"},
+		{"pingReportLimit", s.PingReportLimit, 0, MaxActionLimit, " (0 lifts the limit)"},
 		{"roomCreateWindowSeconds", s.RoomCreateWindowSeconds, 1, MaxActionWindowSeconds, ""},
 		{"matchStartWindowSeconds", s.MatchStartWindowSeconds, 1, MaxActionWindowSeconds, ""},
 		{"roomJoinWindowSeconds", s.RoomJoinWindowSeconds, 1, MaxActionWindowSeconds, ""},
 		{"spectateWindowSeconds", s.SpectateWindowSeconds, 1, MaxActionWindowSeconds, ""},
 		{"roomUpdateWindowSeconds", s.RoomUpdateWindowSeconds, 1, MaxActionWindowSeconds, ""},
 		{"lobbyUpdateWindowSeconds", s.LobbyUpdateWindowSeconds, 1, MaxActionWindowSeconds, ""},
+		{"pingReportWindowSeconds", s.PingReportWindowSeconds, 1, MaxActionWindowSeconds, ""},
 		{"abuseBanStrikes", s.AbuseBanStrikes, 0, MaxAbuseBanStrikes, " (0 turns the automatic ban off)"},
 		{"abuseBanWindowSeconds", s.AbuseBanWindowSeconds, 1, MaxAbuseBanWindowSeconds, ""},
 		// at least 1: a ban without a duration would be permanent
@@ -278,7 +321,78 @@ func (s *Settings) validate() error {
 			return fmt.Errorf("%s must be %d-%d%s, got %d", f.name, f.min, f.max, f.unit, f.value)
 		}
 	}
+	if err := s.validateLastMileProbes(); err != nil {
+		return err
+	}
+	s.parseGeoOverrides()
 	return nil
+}
+
+// validateLastMileProbes checks each lastMileProbes entry is a host:port a
+// client can send a STUN request to. null and [] both turn the feature off.
+func (s *Settings) validateLastMileProbes() error {
+	if s.LastMileProbes == nil {
+		s.LastMileProbes = []string{}
+	}
+	if len(s.LastMileProbes) > MaxLastMileProbes {
+		return fmt.Errorf("lastMileProbes takes at most %d entries, got %d", MaxLastMileProbes, len(s.LastMileProbes))
+	}
+	for i, raw := range s.LastMileProbes {
+		probe := strings.TrimSpace(raw)
+		if err := checkHostPort(probe); err != nil {
+			return fmt.Errorf("lastMileProbes entry %q: %v", raw, err)
+		}
+		s.LastMileProbes[i] = probe
+	}
+	return nil
+}
+
+// checkHostPort accepts "name:port", "1.2.3.4:port" and "[v6]:port".
+func checkHostPort(hp string) error {
+	if len(hp) > MaxLastMileProbeLength {
+		return errors.New("too long")
+	}
+	host, port, err := net.SplitHostPort(hp)
+	if err != nil {
+		return errors.New("not a host:port like stun.example.com:3478")
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return errors.New("port must be 1-65535")
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if host == "" || strings.HasPrefix(host, ".") || strings.HasPrefix(host, "-") || strings.Contains(host, "..") {
+		return errors.New("not a host name")
+	}
+	for _, r := range host {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '.') {
+			return errors.New("not a host name")
+		}
+	}
+	return nil
+}
+
+// parseGeoOverrides parses geoOverrides. An entry that doesn't parse is
+// logged and skipped rather than failing the file: the rest still apply.
+func (s *Settings) parseGeoOverrides() {
+	if s.GeoOverrides == nil {
+		s.GeoOverrides = []GeoOverride{}
+	}
+	s.geoOverrides = nil
+	for i, entry := range s.GeoOverrides {
+		if i >= MaxGeoOverrides {
+			slog.Warn("lobby config: geoOverrides has too many entries; ignoring the rest",
+				"max", MaxGeoOverrides, "entries", len(s.GeoOverrides))
+			break
+		}
+		ov, err := geo.ParseOverride(entry.CIDR, entry.Country)
+		if err != nil {
+			slog.Warn("lobby config: skipping a geoOverrides entry", "cidr", entry.CIDR, "country", entry.Country, "err", err)
+			continue
+		}
+		s.geoOverrides = append(s.geoOverrides, ov)
+	}
 }
 
 // AdminLoginPolicy is adminLoginMaxFailures and adminLoginBanSeconds: how
@@ -341,6 +455,10 @@ func (s *Settings) ActionLimits() ratelimit.ActionLimits { return s.actionLimits
 func (s *Settings) RoomListMinInterval() time.Duration {
 	return time.Duration(s.RoomListMinIntervalMs) * time.Millisecond
 }
+
+// CountryOverrides is geoOverrides, parsed, without the entries that didn't
+// parse. The same value comes back on every call; treat it as read only.
+func (s *Settings) CountryOverrides() geo.Overrides { return s.geoOverrides }
 
 // Store holds the current settings and reloads them from their file.
 type Store struct {

@@ -64,6 +64,9 @@ type User struct {
 	RomHashes map[string]struct{}
 
 	PingToServer uint16
+	// The PC's own access latency in ms (HEARTBEAT lastMile), 0 until known.
+	// Use GetLastMile/SetLastMile.
+	LastMile uint16
 
 	CurrentRoom  *Room
 	CurrentMatch *Match
@@ -259,4 +262,18 @@ func (u *User) SetPingToServer(rtt uint16) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.PingToServer = rtt
+}
+
+func (u *User) GetLastMile() uint16 {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.LastMile
+}
+
+// SetLastMile records the PC's access latency and returns the one it replaces.
+func (u *User) SetLastMile(ms uint16) (was uint16) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	was, u.LastMile = u.LastMile, ms
+	return was
 }

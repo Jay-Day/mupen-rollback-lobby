@@ -68,6 +68,78 @@ func TestCountryCodeDropsTheUnknownMarker(t *testing.T) {
 	}
 }
 
+func mustOverride(t *testing.T, cidr, country string) Override {
+	t.Helper()
+	ov, err := ParseOverride(cidr, country)
+	if err != nil {
+		t.Fatalf("ParseOverride(%q, %q): %v", cidr, country, err)
+	}
+	return ov
+}
+
+func TestParseOverride(t *testing.T) {
+	ov := mustOverride(t, " 203.0.113.77/24 ", "do")
+	if ov.Prefix.String() != "203.0.113.0/24" || ov.Country != "DO" {
+		t.Fatalf("parsed %v %q, want 203.0.113.0/24 DO", ov.Prefix, ov.Country)
+	}
+	if ov := mustOverride(t, "2001:db8::/32", "JM"); ov.Prefix.String() != "2001:db8::/32" {
+		t.Fatalf("IPv6 parsed as %v", ov.Prefix)
+	}
+	// an IPv4-mapped network is kept in IPv4 form
+	if ov := mustOverride(t, "::ffff:198.51.100.0/120", "PR"); ov.Prefix.String() != "198.51.100.0/24" {
+		t.Fatalf("mapped network parsed as %v", ov.Prefix)
+	}
+	for _, bad := range [][2]string{
+		{"203.0.113.7", "DO"},    // an address, not a network
+		{"203.0.113.0/33", "DO"}, // no such mask
+		{"not-a-cidr", "DO"},
+		{"203.0.113.0/24", ""},    // no country
+		{"203.0.113.0/24", "DOM"}, // three letters
+		{"203.0.113.0/24", "D1"},  // not letters
+		{"203.0.113.0/24", "ZZ"},  // the database's "no country"
+		{"::ffff:0.0.0.0/64", "PR"},
+	} {
+		if _, err := ParseOverride(bad[0], bad[1]); err == nil {
+			t.Errorf("ParseOverride(%q, %q) accepted", bad[0], bad[1])
+		}
+	}
+}
+
+func TestCountryOverrides(t *testing.T) {
+	ov := Overrides{
+		mustOverride(t, "203.0.113.0/24", "DO"),
+		mustOverride(t, "203.0.113.128/25", "PR"), // more specific wins
+		mustOverride(t, "203.0.113.0/24", "JM"),   // same size as the first: the first wins
+		mustOverride(t, "2001:db8::/32", "BR"),
+		mustOverride(t, "10.0.0.0/8", "US"), // even a private network, for test rigs
+		mustOverride(t, "8.8.8.0/24", "CA"), // overrides the database
+	}
+	cases := map[string]string{
+		"203.0.113.5":        "DO",
+		"203.0.113.200":      "PR",
+		"::ffff:203.0.113.5": "DO",
+		"2001:db8::1":        "BR",
+		"10.1.2.3":           "US",
+		"8.8.8.8":            "CA",
+		"8.8.4.4":            "US", // outside every override: the database's answer
+		"192.168.1.1":        "",
+		"":                   "",
+		"garbage":            "",
+	}
+	for ip, want := range cases {
+		if got := CountryFromIPWith(ip, ov); got != want {
+			t.Errorf("CountryFromIPWith(%q) = %q, want %q", ip, got, want)
+		}
+	}
+	// no overrides: just the database
+	if got := CountryFromIPWith("8.8.8.8", nil); got != CountryFromIP("8.8.8.8") || got != "US" {
+		t.Fatalf("without overrides 8.8.8.8 = %q", got)
+	}
+	if RegionForCountry("DO") != RegionUSEast || RegionForCountry("ZA") != RegionUnknown {
+		t.Fatal("RegionForCountry disagrees with the table")
+	}
+}
+
 func TestRefineNorthAmerica(t *testing.T) {
 	cases := []struct {
 		name   string
