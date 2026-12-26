@@ -904,8 +904,11 @@ type RoomSummary struct {
 	MatchID      uint64   `json:"matchId,omitempty"`      // current match id (set while in-game), for SPECTATE_START
 	ViewerCount  int      `json:"viewerCount,omitempty"`  // live replay audience; omitted at zero
 	// ViewerIDs are the lobby users ViewerCount counts, by presence id in
-	// ascending order, so a match's players and viewers can see who's
-	// watching. Omitted at zero; HELLO_OK viewerList says it's sent at all.
+	// ascending order. Like the rest of the room list, they go to every
+	// connected client, private rooms included: Private limits who can join,
+	// not who can watch. Clients show them only to the match's players and
+	// viewers, but that is a display choice, not an access rule.
+	// Omitted at zero; HELLO_OK viewerList says it's sent at all.
 	ViewerIDs []uint64 `json:"viewerIds,omitempty"`
 	// LateJoin marks an in-game room with a free seat that a late-join capable
 	// client may enter; the host can then add them to the running match.
