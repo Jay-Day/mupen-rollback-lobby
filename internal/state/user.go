@@ -58,6 +58,15 @@ type User struct {
 	// Whom the PC last wrote to, and when: they may answer for a while even with
 	// NoPrivateMessages on. Owner only.
 	pmSentAt map[uint64]time.Time
+	// Whether the PC hears lobby.json's spectatorChatForPlayers change (HELLO
+	// spectatorChatLive), and whether HELLO_OK told it that a match's players
+	// share its spectators' chat; see SpectatorChatWithPlayers. Owner only.
+	SpectatorChatLive    bool
+	spectatorChatAtLogin bool
+	// The PC reports controller input in its matches (MATCH_ACTIVITY) and
+	// shows IDLE_WARNING (HELLO inputActivity). Owner only, like
+	// SpectatorChatLive.
+	InputActivity bool
 
 	// The games this client has, by upper-case MD5, from HELLO. Set once and
 	// only read afterwards.
@@ -146,6 +155,28 @@ func (u *User) SetChallengesOff(off bool) bool {
 	}
 	owner.NoChallenges = off
 	return true
+}
+
+// SetSpectatorChatAtLogin records on u's owner what HELLO_OK told its PC:
+// whether a match's players share its spectators' chat.
+func (u *User) SetSpectatorChatAtLogin(on bool) {
+	owner := u.Primary()
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	owner.spectatorChatAtLogin = on
+}
+
+// SpectatorChatWithPlayers reports whether u's PC is on a live replay's chat
+// together with the match's players while lobby.json lets them: its client
+// can show that (SpectatorChat), and either follows lobby.json as it changes
+// (SpectatorChatLive) or was told at login that the players share it. One
+// that can't follow and was told they don't says so until it reconnects, so
+// it stays out even after lobby.json lets the players in.
+func (u *User) SpectatorChatWithPlayers() bool {
+	owner := u.Primary()
+	owner.mu.RLock()
+	defer owner.mu.RUnlock()
+	return owner.SpectatorChat && (owner.SpectatorChatLive || owner.spectatorChatAtLogin)
 }
 
 // PrivateMessageReplyWindow is how long someone who got a private message can

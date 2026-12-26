@@ -376,6 +376,10 @@ func (h *Hub) commitAdmission(room *state.Room, match *state.Match, admit *state
 
 	slog.Info("late join committed", "match", match.ID, "admit", admit.ID, "joiner", joiner.Username,
 		"slot", admit.Slot, "seats", len(group))
+	// Joining is input from the joiner's PC (idle.go).
+	h.noteMatchInput(room, match, joiner)
+	// It doesn't put off matchMax, whose warning the joiner now plays under.
+	h.repeatIdleWarning(room, joiner)
 
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
