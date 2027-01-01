@@ -91,6 +91,12 @@ func joinRefusal(u *state.User, room *state.Room) string {
 		!(roomAcceptsLateJoin(room) && canLateJoin(u)) {
 		return protocol.ReasonAlreadyStarted
 	}
+	// Seats past the match's ports are for the next match. Too few seats at all
+	// is the callers' to say.
+	_, _, _, players, maxPlayers, st := room.Snapshot()
+	if n := len(u.Group()); st == state.RoomStateInGame && maxPlayers-players >= n && !matchHasPortsFor(room, n) {
+		return protocol.ReasonAlreadyStarted
+	}
 	return ""
 }
 
@@ -606,9 +612,10 @@ func (h *Hub) handleRoomUpdateLiveReplay(c *Client, env protocol.Envelope) {
 	h.noteRoomActivity(room)
 }
 
-// handleRoomUpdateLateJoin turns late join on or off for the room's next
-// match. Host-only and waiting-only: a running match keeps the sizing it
-// started with (see matchSeatsFor).
+// handleRoomUpdateLateJoin turns late join on or off for the room's matches,
+// the running one included if it has ports to offer (Match.Seats). Host-only.
+// Turned off mid-match, whoever waits outside the match keeps their seat for
+// the next one. Nothing changes during a hand-off, which may be adding someone.
 func (h *Hub) handleRoomUpdateLateJoin(c *Client, env protocol.Envelope) {
 	var req protocol.RoomUpdateLateJoinRequest
 	if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -622,9 +629,19 @@ func (h *Hub) handleRoomUpdateLateJoin(c *Client, env protocol.Envelope) {
 		slog.Debug("ROOM_UPDATE_LATE_JOIN rejected: not host", "user", c.user.Username, "room", room.ID)
 		return
 	}
-	if room.State != state.RoomStateWaiting || room.QuickMatch {
-		slog.Debug("ROOM_UPDATE_LATE_JOIN rejected: not waiting, or quick match",
-			"room", room.ID, "state", room.State, "quick", room.QuickMatch)
+	if room.QuickMatch {
+		slog.Debug("ROOM_UPDATE_LATE_JOIN rejected: quick match", "room", room.ID)
+		return
+	}
+	match := roomMatch(room)
+	if match != nil {
+		h.endStaleAdmission(room, match)
+	}
+	if room.State != state.RoomStateWaiting &&
+		(room.State != state.RoomStateInGame || match == nil || match.Seats == 0 || match.AdmissionRunning()) {
+		slog.Debug("ROOM_UPDATE_LATE_JOIN rejected: the match can't change it now",
+			"room", room.ID, "state", room.State)
+		h.resendRoomState(c, room)
 		return
 	}
 	if ok, retry := h.allowAction(c, ratelimit.ActionRoomUpdate); !ok {
@@ -636,6 +653,10 @@ func (h *Hub) handleRoomUpdateLateJoin(c *Client, env protocol.Envelope) {
 	}
 	slog.Info("room late join updated", "room", room.ID, "enabled", req.Enabled, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	if match != nil {
+		// The list says whether a running match takes people.
+		h.broadcastRoomList()
+	}
 	h.noteRoomActivity(room)
 }
 
@@ -682,9 +703,11 @@ func roomResizable(r *state.Room) bool {
 	return !r.QuickMatch && !r.Private
 }
 
-// handleRoomUpdateMaxPlayers changes how many seats the room has. Host-only,
-// and only while it waits: a running match was sized when it started. It can't
-// drop below the players already seated.
+// handleRoomUpdateMaxPlayers changes how many seats the room has. Host-only. It
+// can't drop below the players already seated. A running match keeps the ports
+// it started with (matchSeatsFor): a seat past them is for the next match, and
+// a seat someone plays in stays. Nothing changes during a hand-off, which adds
+// its joiner on the port they sat in when it began.
 func (h *Hub) handleRoomUpdateMaxPlayers(c *Client, env protocol.Envelope) {
 	var req protocol.RoomUpdateMaxPlayersRequest
 	if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -698,7 +721,16 @@ func (h *Hub) handleRoomUpdateMaxPlayers(c *Client, env protocol.Envelope) {
 		slog.Debug("ROOM_UPDATE_MAX_PLAYERS rejected: not host", "user", c.user.Username, "room", room.ID)
 		return
 	}
-	if !roomResizable(room) || room.State != state.RoomStateWaiting {
+	if !roomResizable(room) {
+		return
+	}
+	match := roomMatch(room)
+	if match != nil {
+		h.endStaleAdmission(room, match)
+	}
+	if room.State != state.RoomStateWaiting &&
+		(room.State != state.RoomStateInGame || match == nil || match.AdmissionRunning()) {
+		h.resendRoomState(c, room)
 		return
 	}
 	if req.MaxPlayers < minRoomPlayers || req.MaxPlayers > maxRoomPlayers {
@@ -706,8 +738,9 @@ func (h *Hub) handleRoomUpdateMaxPlayers(c *Client, env protocol.Envelope) {
 	}
 	changed, ok := room.SetMaxPlayers(req.MaxPlayers)
 	if !ok {
-		slog.Debug("ROOM_UPDATE_MAX_PLAYERS rejected: fewer seats than players", "room", room.ID,
+		slog.Debug("ROOM_UPDATE_MAX_PLAYERS rejected: a seat in use would go", "room", room.ID,
 			"max", req.MaxPlayers)
+		h.resendRoomState(c, room)
 		return
 	}
 	if !changed {
@@ -717,6 +750,12 @@ func (h *Hub) handleRoomUpdateMaxPlayers(c *Client, env protocol.Envelope) {
 	h.broadcastRoomState(room)
 	h.broadcastRoomList()
 	h.noteRoomActivity(room)
+}
+
+// resendRoomState shows the host the room as it is, after a change their client
+// already drew was refused.
+func (h *Hub) resendRoomState(c *Client, room *state.Room) {
+	c.sendEnvelope(protocol.TypeRoomState, "", h.roomState(room))
 }
 
 // roomRenamable reports whether the host may rename the room: a quick match
@@ -1141,8 +1180,9 @@ func isHex(s string, length int) bool {
 }
 
 // handleRoomSwapSlots lets the host re-order players by exchanging two seats
-// (P1-P4). Host-only and only while the room is waiting. Either slot may be
-// empty (the occupied player just moves to it). Rebroadcasts ROOM_STATE.
+// (P1-P4). Host-only. Either slot may be empty (the occupied player just moves
+// to it). While a match runs, only seats nobody in it sits in: a player's port
+// moves with MATCH_RESEAT. Rebroadcasts ROOM_STATE.
 func (h *Hub) handleRoomSwapSlots(c *Client, env protocol.Envelope) {
 	var req protocol.RoomSwapSlotsRequest
 	if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -1156,8 +1196,13 @@ func (h *Hub) handleRoomSwapSlots(c *Client, env protocol.Envelope) {
 		slog.Debug("ROOM_SWAP_SLOTS rejected: not host", "user", c.user.Username, "room", room.ID)
 		return
 	}
-	if room.State != state.RoomStateWaiting {
-		slog.Debug("ROOM_SWAP_SLOTS rejected: not waiting", "room", room.ID, "state", room.State)
+	if match := roomMatch(room); match != nil {
+		h.endStaleAdmission(room, match)
+	}
+	if room.State != state.RoomStateWaiting && !waitingSeatsMovable(room, req.SlotA, req.SlotB) {
+		slog.Debug("ROOM_SWAP_SLOTS rejected: players of the match, or a hand-off running",
+			"room", room.ID, "state", room.State, "a", req.SlotA, "b", req.SlotB)
+		h.resendRoomState(c, room)
 		return
 	}
 	if req.SlotA < 1 || req.SlotA > room.MaxPlayers ||
@@ -1169,12 +1214,27 @@ func (h *Hub) handleRoomSwapSlots(c *Client, env protocol.Envelope) {
 		h.refuseRoomUpdate(c, room, retry)
 		return
 	}
+	hadPort := matchHasPortsFor(room, 1)
 	if !room.SwapSlots(req.SlotA, req.SlotB) {
 		return // both slots empty — nothing changed, skip the rebroadcast
 	}
 	slog.Info("room slots swapped", "room", room.ID, "a", req.SlotA, "b", req.SlotB, "by", c.user.Username)
 	h.broadcastRoomState(room)
+	if matchHasPortsFor(room, 1) != hadPort {
+		h.broadcastRoomList() // someone new can join the match now, or no longer
+	}
 	h.noteRoomActivity(room)
+}
+
+// waitingSeatsMovable reports whether the host may exchange two seats of a room
+// whose match is running: nobody in the match sits in either, and no hand-off
+// is running, which adds its joiner on the port they sat in when it began.
+func waitingSeatsMovable(room *state.Room, slotA, slotB int) bool {
+	match := roomMatch(room)
+	if room.QuickMatch || room.State != state.RoomStateInGame || match == nil || match.AdmissionRunning() {
+		return false
+	}
+	return !room.PlayedIn(slotA, slotB)
 }
 
 // handleRoomKick lets the host remove another player from the room (and the
@@ -1249,13 +1309,14 @@ func (h *Hub) startMatchInRoom(room *state.Room, initiator string) {
 	}
 
 	peers := make([]protocol.MatchPeer, 0, len(room.Players))
-	match.Ports = match.Seats
+	sparePorts := sparePortsFor(room)
+	match.Ports = max(match.Seats, sparePorts)
 	for _, seat := range room.Players {
 		if seat.User == nil {
 			continue
 		}
 		// Clients emulate up to the highest occupied seat when the match
-		// isn't sized for late joiners.
+		// has no spare ports.
 		match.Ports = max(match.Ports, seat.Slot)
 		match.Players = append(match.Players, seat.User)
 		seat.User.CurrentMatch = match
@@ -1280,6 +1341,10 @@ func (h *Hub) startMatchInRoom(room *state.Room, initiator string) {
 		KeyframeIntervalSec: settings.LiveReplayKeyframeSeconds,
 		KeyframeOnDemand:    settings.LiveReplayKeyframeOnDemand,
 		Seats:               match.Seats,
+	}
+	if sparePorts > 0 {
+		payload.Seats = match.Ports
+		payload.UnplugsPorts = true
 	}
 	h.broadcastToRoom(room, protocol.TypeMatchBegin, payload)
 
@@ -1577,10 +1642,11 @@ func (h *Hub) handleMatchFinished(c *Client, env protocol.Envelope) {
 	}
 
 	if !isHost {
-		// Non-host drop: match keeps running for the rest of the seats. A
-		// match open to late joiners shows the dropper as waiting, so the
-		// host can add them back.
-		if roomAcceptsLateJoin(room) {
+		// Non-host drop: match keeps running for the rest of the seats. The
+		// room shows the dropper as out of it, so the host can move them, take
+		// their seat's place away, or add them back with late join on. A quick
+		// match room's host can do none of that, so it isn't told.
+		if !room.QuickMatch {
 			h.broadcastRoomState(room)
 		}
 		return
@@ -1679,7 +1745,7 @@ func (h *Hub) buildRoomListPayload() protocol.RoomListPayload {
 			MatchID:           matchID,
 			ViewerCount:       len(viewerIDs),
 			ViewerIDs:         viewerIDs,
-			LateJoin:          players < max && !r.Private && roomAcceptsLateJoin(r),
+			LateJoin:          !r.Private && matchHasPortsFor(r, 1),
 			Private:           r.Private,
 			MaxPing:           maxPing,
 			WiredOnly:         wiredOnly,
@@ -1756,6 +1822,14 @@ func roomStatePayload(r *state.Room) protocol.RoomStatePayload {
 		},
 		State: string(r.State),
 	}
+	if m := roomMatch(r); m != nil && r.State == state.RoomStateInGame {
+		out.SeatsInGame = !r.QuickMatch
+		out.MatchPorts = m.Ports
+		if !r.QuickMatch {
+			switchable := m.Seats > 0
+			out.LateJoinSwitchable = &switchable
+		}
+	}
 	if r.Host != nil {
 		out.HostID = r.Host.ID
 	}
@@ -1763,7 +1837,7 @@ func roomStatePayload(r *state.Room) protocol.RoomStatePayload {
 		out.GameOptionsOffered = true
 		out.GameOptionsMax = gameOptionsMax
 		out.GameOptionParams = true
-		enabled := r.LateJoinEnabled
+		enabled := r.LateJoinOn()
 		out.LateJoinEnabled = &enabled
 		out.SaveData = &protocol.RoomSaveDataPayload{}
 		if r.SaveData != nil {

@@ -3,7 +3,6 @@ package ws
 import (
 	"encoding/json"
 	"log/slog"
-	"time"
 
 	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/ratelimit"
@@ -86,8 +85,10 @@ func (h *Hub) handleMatchReseat(c *Client, env protocol.Envelope) {
 		c.sendMatchReseatFail(req.MatchID, protocol.ReasonReseatUnsupported)
 		return
 	}
-	// The clients emulate a fixed number of ports; a swap stays within them.
-	if req.SlotA < 1 || req.SlotA > match.Ports || req.SlotB < 1 || req.SlotB > match.Ports ||
+	// The clients emulate a fixed number of ports, which can be more than the
+	// room has seats; a swap stays within both.
+	ports := min(match.Ports, room.MaxPlayers)
+	if req.SlotA < 1 || req.SlotA > ports || req.SlotB < 1 || req.SlotB > ports ||
 		req.SlotA == req.SlotB {
 		c.sendMatchReseatFail(req.MatchID, protocol.ReasonInvalidSlots)
 		return
@@ -99,7 +100,8 @@ func (h *Hub) handleMatchReseat(c *Client, env protocol.Envelope) {
 			moves = true
 		}
 	}
-	// Moving only members outside the match changes nothing in the game.
+	// Moving only members outside the match changes nothing in the game, so
+	// that's a ROOM_SWAP_SLOTS.
 	if !moves {
 		c.sendMatchReseatFail(req.MatchID, protocol.ReasonInvalidSlots)
 		return
@@ -109,9 +111,7 @@ func (h *Hub) handleMatchReseat(c *Client, env protocol.Envelope) {
 		return
 	}
 
-	if old := match.CurrentAdmission(); old != nil && time.Since(old.StartedAt) > admitStaleAfter {
-		h.abortAdmission(room, match, old.ID, "timeout", 0)
-	}
+	h.endStaleAdmission(room, match)
 	admit, epoch, ok := match.BeginReseat(admitIDs.Add(1), req.SlotA, req.SlotB)
 	if !ok {
 		c.sendMatchReseatFail(req.MatchID, protocol.ReasonAdmitBusy)

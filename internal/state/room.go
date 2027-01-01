@@ -1,6 +1,7 @@
 package state
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/jay-day/rmgk-lobby/internal/usernames"
@@ -48,7 +49,7 @@ type Room struct {
 	DelayAuto         bool
 	PredictionAuto    bool
 	LiveReplayEnabled bool // host's room-wide choice for streaming the next match
-	LateJoinEnabled   bool // host's choice: the next match can take players mid-game
+	LateJoinEnabled   bool // host's choice: matches can take players mid-game
 	Visibility        Visibility
 	Password          string
 	// QuickMatch rooms are paired by the matchmaker; nobody joins them mid-match.
@@ -259,6 +260,14 @@ func (r *Room) SetLateJoinEnabled(enabled bool) bool {
 	return true
 }
 
+// LateJoinOn reports the host's late join choice, which can change while a
+// match runs.
+func (r *Room) LateJoinOn() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.LateJoinEnabled
+}
+
 // JoinLimits returns the room's maximum ping (0 for any) and whether it's
 // wired only.
 func (r *Room) JoinLimits() (maxPing int, wiredOnly bool) {
@@ -417,8 +426,10 @@ func (r *Room) SwapSlots(slotA, slotB int) bool {
 }
 
 // SetMaxPlayers changes the number of seats and reports whether it changed.
-// It refuses fewer seats than players seated; anyone in a seat that goes away
-// moves to the lowest free one. The caller checks host, state and range.
+// It refuses fewer seats than players seated, and taking away the seat of
+// someone in the running match, whose port the game is using. Anyone else in a
+// seat that goes away moves to the lowest free one. The caller checks host,
+// state and range.
 func (r *Room) SetMaxPlayers(max int) (changed bool, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -432,6 +443,8 @@ func (r *Room) SetMaxPlayers(max int) (changed bool, ok bool) {
 	for _, seat := range r.Players {
 		if seat.Slot <= max {
 			used[seat.Slot] = true
+		} else if seat.User != nil && seat.User.CurrentMatch != nil {
+			return false, false
 		}
 	}
 	for _, seat := range r.Players {
@@ -448,6 +461,33 @@ func (r *Room) SetMaxPlayers(max int) (changed bool, ok bool) {
 	}
 	r.MaxPlayers = max
 	return true, true
+}
+
+// FreePorts counts the empty seats among the first ports ones: where someone
+// new could sit in a match that emulates that many controller ports.
+func (r *Room) FreePorts(ports int) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ports = min(ports, r.MaxPlayers)
+	free := ports
+	for _, seat := range r.Players {
+		if seat.Slot <= ports {
+			free--
+		}
+	}
+	return free
+}
+
+// PlayedIn reports whether someone in a match sits in one of these slots.
+func (r *Room) PlayedIn(slots ...int) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, seat := range r.Players {
+		if slices.Contains(slots, seat.Slot) && seat.User != nil && seat.User.CurrentMatch != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // MarkKicked bars a user from rejoining this room. The set belongs to the Room,

@@ -67,31 +67,73 @@ func canLateJoin(u *state.User) bool {
 // roomMatch returns the room's running match. The host is always in it: a
 // host drop ends the match and a host leave dissolves the room.
 func roomMatch(room *state.Room) *state.Match {
-	if room == nil || room.Host == nil {
+	if room == nil {
 		return nil
 	}
-	m := room.Host.CurrentMatch
+	host := room.Host
+	if host == nil {
+		return nil
+	}
+	m := host.CurrentMatch
 	if m == nil || m.RoomID != room.ID {
 		return nil
 	}
 	return m
 }
 
+// lateJoinMatch returns the room's running match if it can take more players,
+// otherwise nil. The host can end the match at any moment on their own
+// goroutine, so callers use what this returned instead of looking it up again.
+func lateJoinMatch(room *state.Room) *state.Match {
+	if room == nil || room.QuickMatch || room.State != state.RoomStateInGame || !room.LateJoinOn() {
+		return nil
+	}
+	if m := roomMatch(room); m != nil && m.Seats > 0 {
+		return m
+	}
+	return nil
+}
+
 // roomAcceptsLateJoin reports whether the room's running match can take more
 // players.
 func roomAcceptsLateJoin(room *state.Room) bool {
-	if room == nil || room.QuickMatch || room.State != state.RoomStateInGame {
-		return false
-	}
-	m := roomMatch(room)
-	return m != nil && m.Seats > 0
+	return lateJoinMatch(room) != nil
 }
 
-// matchSeatsFor sizes a new match: every port the room can seat when the host
-// turned late join on and all of its players can take part in one, otherwise
-// 0 (the older sizing).
+// matchHasPortsFor reports whether n more players could be added to the room's
+// running match from the seats free now. A room grown since the match started
+// can have seats past the match's ports, and those are for the next match.
+func matchHasPortsFor(room *state.Room, n int) bool {
+	m := lateJoinMatch(room)
+	return m != nil && room.FreePorts(m.Seats) >= n
+}
+
+// sparePortsFor is how many ports a new match gets when the spare ones can be
+// unplugged, so the game doesn't see them: every seat the room has, or all a
+// game has when the host may add seats while it runs. Late joiners take them,
+// and with late join on or off the host can move players to them. 0 when
+// somebody's client can't do that.
+func sparePortsFor(room *state.Room) int {
+	if room.QuickMatch || !roomUnplugsPorts(room) {
+		return 0
+	}
+	for _, u := range room.SeatedUsers() {
+		if !canReseat(u) {
+			return 0
+		}
+	}
+	if roomResizable(room) {
+		return maxRoomPlayers
+	}
+	return room.MaxPlayers
+}
+
+// matchSeatsFor is how many ports of a new match late joiners may take while
+// late join is on. 0 when they never can: somebody's client can't take part in
+// a hand-off, or late join is off and the match gets no spare ports, so turning
+// it on later would have none to offer.
 func matchSeatsFor(room *state.Room) int {
-	if room.QuickMatch || room.MaxPlayers < 2 || !room.LateJoinEnabled {
+	if room.QuickMatch || room.MaxPlayers < 2 {
 		return 0
 	}
 	for _, seat := range room.Players {
@@ -99,14 +141,29 @@ func matchSeatsFor(room *state.Room) int {
 			return 0
 		}
 	}
-	return room.MaxPlayers
+	spare := sparePortsFor(room)
+	if spare == 0 && !room.LateJoinOn() {
+		return 0
+	}
+	return max(room.MaxPlayers, spare)
+}
+
+// roomUnplugsPorts reports whether everyone seated can play a match with
+// nothing plugged into the ports without a player.
+func roomUnplugsPorts(room *state.Room) bool {
+	for _, u := range room.SeatedUsers() {
+		if !u.UnplugsPorts {
+			return false
+		}
+	}
+	return true
 }
 
 // roomCanStartAlone reports whether the host may start with nobody else seated.
 // Only a match that can take late joiners qualifies; otherwise nobody could ever
 // join it.
 func roomCanStartAlone(room *state.Room) bool {
-	return matchSeatsFor(room) > 0
+	return room.LateJoinOn() && matchSeatsFor(room) > 0
 }
 
 func matchPeerFor(u *state.User, slot int) protocol.MatchPeer {
@@ -168,6 +225,14 @@ func sendEnvelopeTo(u *state.User, msgType string, data any) {
 	}
 }
 
+// endStaleAdmission gives up on a hand-off that never finished, so it doesn't
+// hold up whatever the host does next.
+func (h *Hub) endStaleAdmission(room *state.Room, match *state.Match) {
+	if old := match.CurrentAdmission(); old != nil && time.Since(old.StartedAt) > admitStaleAfter {
+		h.abortAdmission(room, match, old.ID, "timeout", 0)
+	}
+}
+
 func (h *Hub) handleMatchAdmit(c *Client, env protocol.Envelope) {
 	var req protocol.MatchAdmitRequest
 	if err := json.Unmarshal(env.Data, &req); err != nil {
@@ -212,7 +277,9 @@ func (h *Hub) handleMatchAdmit(c *Client, env protocol.Envelope) {
 		joiners = append(joiners, matchPeerFor(u, slot))
 	}
 	// Builds emulate differently (see the v0.9.14/v0.9.15 divergence), so a
-	// joiner must run exactly the host's build to stay in sync.
+	// joiner must run exactly the host's build to stay in sync. It's also why
+	// UnplugsPorts needs no check here: the same build says the same, and the
+	// host's controller settings tell the joiner which ports are empty.
 	if joiner.ClientVersion != c.user.ClientVersion {
 		c.sendMatchAdmitFail(req.MatchID, req.UserID, protocol.ReasonVersionMismatch)
 		return
@@ -226,9 +293,7 @@ func (h *Hub) handleMatchAdmit(c *Client, env protocol.Envelope) {
 		return
 	}
 
-	if old := match.CurrentAdmission(); old != nil && time.Since(old.StartedAt) > admitStaleAfter {
-		h.abortAdmission(room, match, old.ID, "timeout", 0)
-	}
+	h.endStaleAdmission(room, match)
 	admit, epoch, ok := match.BeginAdmission(admitIDs.Add(1), joiner, joinerSlot)
 	if !ok {
 		c.sendMatchAdmitFail(req.MatchID, req.UserID, protocol.ReasonAdmitBusy)
@@ -376,6 +441,8 @@ func (h *Hub) commitAdmission(room *state.Room, match *state.Match, admit *state
 
 	slog.Info("late join committed", "match", match.ID, "admit", admit.ID, "joiner", joiner.Username,
 		"slot", admit.Slot, "seats", len(group))
+	// Their connection is the game's now: nobody measures it any more.
+	sendPingCheckEnds(h.pingChecks.endWith(joiner))
 	// Joining is input from the joiner's PC (idle.go).
 	h.noteMatchInput(room, match, joiner)
 	// It doesn't put off matchMax, whose warning the joiner now plays under.

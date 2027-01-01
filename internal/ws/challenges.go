@@ -235,7 +235,23 @@ func inviteRefusal(sender, target *state.User, room *state.Room) bool {
 	if localPlayersRefusal(target.Primary(), room) != "" {
 		return true
 	}
-	return room.State != state.RoomStateWaiting && !(roomAcceptsLateJoin(room) && canLateJoin(target.Primary()))
+	return room.State != state.RoomStateWaiting &&
+		!(matchHasPortsFor(room, len(group)) && canLateJoin(target.Primary()))
+}
+
+// invitesFromMatch reports whether u, who's playing, may still invite people:
+// to the room of that match, while it takes late joiners. Otherwise a player
+// has nowhere to take anyone.
+func invitesFromMatch(u *state.User) bool {
+	room := u.CurrentRoom
+	return room != nil && u.CurrentMatch == roomMatch(room) && roomAcceptsLateJoin(room)
+}
+
+// inviteVersionRefusal reports whether target's PC couldn't be added to room's
+// running match for its build (handleMatchAdmit takes only the host's).
+func inviteVersionRefusal(target *state.User, room *state.Room) bool {
+	return room.State == state.RoomStateInGame && room.Host != nil &&
+		target.Primary().ClientVersion != room.Host.ClientVersion
 }
 
 func (h *Hub) handleChallengeSend(c *Client, env protocol.Envelope) {
@@ -254,7 +270,8 @@ func (h *Hub) handleChallengeSend(c *Client, env protocol.Envelope) {
 		return
 	}
 	target := h.state.GetUser(req.ToUserID)
-	if target == nil || target.Primary() == c.user || c.user.CurrentMatch != nil {
+	if target == nil || target.Primary() == c.user ||
+		(c.user.CurrentMatch != nil && !invitesFromMatch(c.user)) {
 		refuse(protocol.ChallengeUnavailable)
 		return
 	}
@@ -296,6 +313,10 @@ func (h *Hub) handleChallengeSend(c *Client, env protocol.Envelope) {
 			refuse(protocol.ChallengeUnavailable)
 			return
 		}
+		if inviteVersionRefusal(target, room) {
+			refuse(protocol.ChallengeVersion)
+			return
+		}
 		ch.roomID = room.ID
 		ch.rom = protocol.RomInfo{Name: room.RomName, MD5: room.RomMD5, Region: room.RomRegion}
 		_, _, name, players, maxPlayers, _ := room.Snapshot()
@@ -303,6 +324,7 @@ func (h *Hub) handleChallengeSend(c *Client, env protocol.Envelope) {
 		incoming.RoomName = name
 		incoming.RoomPlayers = players
 		incoming.RoomMax = maxPlayers
+		incoming.InGame = room.State == state.RoomStateInGame
 	} else {
 		rom, ok := h.challengeRom(c, req.Rom)
 		if !ok {
@@ -470,7 +492,8 @@ func (h *Hub) handleChallengeRespond(c *Client, env protocol.Envelope) {
 // acceptChallenge seats both PCs and returns the challenge's result.
 func (h *Hub) acceptChallenge(c *Client, ch *challenge) string {
 	from := ch.from.user
-	if from.CurrentMatch != nil || c.user.CurrentMatch != nil {
+	if c.user.CurrentMatch != nil ||
+		(from.CurrentMatch != nil && (ch.roomID == 0 || !invitesFromMatch(from))) {
 		return protocol.ChallengeBusy
 	}
 	if ch.roomID != 0 {
@@ -554,6 +577,10 @@ func (h *Hub) acceptInvite(c *Client, ch *challenge) string {
 	room := h.state.GetRoom(ch.roomID)
 	if room == nil || ch.from.user.CurrentRoom != room || inviteRefusal(ch.from.user, ch.to, room) {
 		return protocol.ChallengeUnavailable
+	}
+	// The match may have started since the invite went out.
+	if inviteVersionRefusal(ch.to, room) {
+		return protocol.ChallengeVersion
 	}
 	if current := c.user.CurrentRoom; current != nil {
 		h.removeUserFromRoom(c.user, current, "left")

@@ -295,6 +295,9 @@ const (
 	ChallengePending     = "pending"        // you already have one out
 	ChallengeBlocked     = "blocked_note"   // the message hit the chat filter
 	ChallengeOff         = "challenges_off" // they don't take challenges
+	// An invite to a running match, to a PC on another build than the host's:
+	// it couldn't be added. (ReasonVersionMismatch's value.)
+	ChallengeVersion = ReasonVersionMismatch
 )
 
 // -- Request payloads --
@@ -324,6 +327,11 @@ type HelloRequest struct {
 	// Advertises support for swapping ports in a running match
 	// (MATCH_RESEAT_*). The host may only do so when every player sets it.
 	Reseat bool `json:"reseat,omitempty"`
+	// Advertises that this client can play a match in which the ports without
+	// a player have no controller plugged in. When every player sets it, a
+	// match open to late joiners gets all four ports, whatever the room's size,
+	// so the host can add seats while it runs (MatchBeginPayload.UnplugsPorts).
+	UnplugsPorts bool `json:"unplugsPorts,omitempty"`
 	// Advertises support for local players: the client routes by each seat's
 	// PeerID. A room never mixes clients that don't with a PC holding several
 	// players, since they'd open a connection per seat.
@@ -434,8 +442,9 @@ type RoomKickRequest struct {
 	UserID uint64 `json:"userId"`
 }
 
-// RoomSwapSlotsRequest exchanges the seats (P1-P4) of two slots. Host-only and
-// only while the room is waiting. Either slot may be empty (the occupied player
+// RoomSwapSlotsRequest exchanges the seats (P1-P4) of two slots. Host-only.
+// While a match runs, only seats nobody in it sits in (RoomStatePayload's
+// SeatsInGame); its players' ports move with MATCH_RESEAT. Either slot may be empty (the occupied player
 // just moves to the other slot). The server rebroadcasts ROOM_STATE after.
 type RoomSwapSlotsRequest struct {
 	SlotA int `json:"slotA"`
@@ -485,9 +494,10 @@ type RoomUpdateLiveReplayRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
-// RoomUpdateLateJoinRequest changes whether the next match can take players
-// mid-game (MATCH_ADMIT). Host-only and waiting-room-only; the server
-// rebroadcasts the choice in ROOM_STATE as LateJoinEnabled.
+// RoomUpdateLateJoinRequest changes whether the room's matches can take players
+// mid-game (MATCH_ADMIT). Host-only. It works in the waiting room, and during a
+// match whose ROOM_STATE has LateJoinSwitchable true; the server rebroadcasts
+// the choice in ROOM_STATE as LateJoinEnabled.
 type RoomUpdateLateJoinRequest struct {
 	Enabled bool `json:"enabled"`
 }
@@ -550,8 +560,9 @@ type RoomUpdateJoinLimitsRequest struct {
 	WiredOnly bool `json:"wiredOnly"`
 }
 
-// RoomUpdateMaxPlayersRequest changes how many seats the room has. Host-only,
-// while the room waits; it can't drop below the players already seated.
+// RoomUpdateMaxPlayersRequest changes how many seats the room has. Host-only;
+// it can't drop below the players already seated, nor take the seat of someone
+// playing (RoomStatePayload's SeatsInGame).
 type RoomUpdateMaxPlayersRequest struct {
 	MaxPlayers int `json:"maxPlayers"`
 }
@@ -1043,15 +1054,29 @@ type RoomStatePayload struct {
 	// (MATCH_RESEAT): every player's client can. One running late join or
 	// swap still refuses another with admit_busy.
 	Reseat bool `json:"reseat,omitempty"`
+	// SeatsInGame tells clients this lobby also takes, while the room's match
+	// runs: ROOM_UPDATE_MAX_PLAYERS (if Resizable), ROOM_SWAP_SLOTS between
+	// seats nobody in the match sits in, and, while LateJoin is set, a
+	// player's CHALLENGE_SEND as an invite to the room. Older servers drop or
+	// refuse them.
+	SeatsInGame bool `json:"seatsInGame,omitempty"`
+	// MatchPorts is how many controller ports the running match has. Someone
+	// seated past them can't be added to it, only play in the next one.
+	MatchPorts int `json:"matchPorts,omitempty"`
 	// CanStartAlone tells the host ROOM_START works with nobody else seated.
 	// Older servers refuse it, so clients need this to offer the option.
 	CanStartAlone bool `json:"canStartAlone,omitempty"`
 	Private       bool `json:"private,omitempty"`
 	// LateJoinEnabled is the host's choice (ROOM_UPDATE_LATE_JOIN, off in a
-	// new room): only then is the next match sized for late joiners. Sent for
-	// every room that has the option (not quick match rooms), so clients can
-	// tell which rooms offer it.
+	// new room): only then do its matches take late joiners. Sent for every
+	// room that has the option (not quick match rooms), so clients can tell
+	// which rooms offer it.
 	LateJoinEnabled *bool `json:"lateJoinEnabled,omitempty"`
+	// LateJoinSwitchable says, while a match runs, whether the host can turn
+	// late join on or off for it: false when it has no ports to offer, because
+	// a client in it is too old. Older servers don't send it; there the choice
+	// can't change mid-match.
+	LateJoinSwitchable *bool `json:"lateJoinSwitchable,omitempty"`
 	// SaveData is the host's choice of starting save (ROOM_UPDATE_SAVE_DATA,
 	// off in a new room). Sent for every room that has the option (not quick
 	// match rooms), so clients can tell which rooms offer it.
@@ -1123,6 +1148,9 @@ type ChallengeIncomingPayload struct {
 	RoomName     string  `json:"roomName,omitempty"`
 	RoomPlayers  int     `json:"roomPlayers,omitempty"`
 	RoomMax      int     `json:"roomMaxPlayers,omitempty"`
+	// InGame: the invite's room has a match running. Whoever accepts waits in
+	// the room until the host adds them to it.
+	InGame bool `json:"inGame,omitempty"`
 	// PingPeerUserID: as ChallengeSentPayload's, for the sender's PC
 	// (FromUserID).
 	PingPeerUserID uint64 `json:"pingPeerUserId,omitempty"`
@@ -1197,11 +1225,17 @@ type MatchBeginPayload struct {
 	// so in BROADCAST_BEGIN and then uploads one only when asked with
 	// BROADCAST_KEYFRAME_REQUEST, instead of every KeyframeIntervalSec.
 	KeyframeOnDemand bool `json:"keyframeOnDemand,omitempty"`
-	// Seats is the number of controller ports every client emulates. It is
-	// the room's capacity when every seated player supports late join, so an
-	// empty seat is an idle controller someone can take over mid-match. Zero
-	// keeps the older sizing (the highest occupied seat).
+	// Seats is the number of controller ports every client emulates.
+	// With UnplugsPorts it's all four in a room that can be resized, otherwise
+	// the room's size, so the host can move players to a spare port. Without,
+	// it's the room's size when the match takes late joiners, and otherwise
+	// zero: clients emulate up to the highest occupied seat. ROOM_STATE's
+	// lateJoin says whether anyone can join.
 	Seats int `json:"seats,omitempty"`
+	// UnplugsPorts: every player's client can play with nothing plugged into
+	// the ports without a player. Seats may then be more than the room has, and
+	// the host must leave those ports unplugged.
+	UnplugsPorts bool `json:"unplugsPorts,omitempty"`
 }
 
 // MatchAdmitRequest is the host asking to add a waiting room member to the

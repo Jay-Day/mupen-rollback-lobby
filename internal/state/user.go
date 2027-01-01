@@ -39,6 +39,7 @@ type User struct {
 	ICESupported  bool   // room-scoped libjuice signaling/transport support
 	LateJoin      bool   // can join a running match (MATCH_ADMIT_*)
 	Reseat        bool   // can swap ports in a running match (MATCH_RESEAT_*)
+	UnplugsPorts  bool   // can play with nothing plugged into the empty ports
 	LocalPlayers  bool   // reads the peerId routing that local players need
 	Social        bool   // can receive private messages and challenges
 	SpectatorChat bool   // shares a match's spectator chat with its players

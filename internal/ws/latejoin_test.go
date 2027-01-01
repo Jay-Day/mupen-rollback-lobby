@@ -440,8 +440,8 @@ func TestLateJoinIsOffUntilTheHostTurnsItOn(t *testing.T) {
 		}
 	}
 
-	// Turned off again, the match isn't sized for late joiners and nobody can
-	// enter it.
+	// Turned off again, these clients can't unplug spare ports, so the match
+	// has none for late joiners and nobody can enter it.
 	f.send("host", protocol.TypeRoomUpdateLateJoin, protocol.RoomUpdateLateJoinRequest{Enabled: false})
 	f.send("host", protocol.TypeRoomStart, struct{}{})
 	match := host.CurrentMatch
@@ -453,10 +453,13 @@ func TestLateJoinIsOffUntilTheHostTurnsItOn(t *testing.T) {
 		t.Fatal("joined a running match with late join off")
 	}
 
-	// The running match keeps its sizing.
+	// With no ports to offer, the running match can't be opened up either.
 	f.send("host", protocol.TypeRoomUpdateLateJoin, protocol.RoomUpdateLateJoinRequest{Enabled: true})
 	if f.room.LateJoinEnabled {
-		t.Fatal("late join changed mid-match")
+		t.Fatal("late join turned on in a match with no ports for it")
+	}
+	if st := roomStatePayload(f.room); st.LateJoinSwitchable == nil || *st.LateJoinSwitchable {
+		t.Fatalf("room state %+v", st)
 	}
 
 	// Quick match rooms don't have the option at all.

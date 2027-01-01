@@ -447,6 +447,7 @@ func (h *Hub) handleHello(c *Client, env protocol.Envelope) error {
 		ICESupported:      req.ICESupported,
 		LateJoin:          req.LateJoin,
 		Reseat:            req.Reseat,
+		UnplugsPorts:      req.UnplugsPorts,
 		LocalPlayers:      req.LocalPlayers,
 		Social:            req.Social,
 		SpectatorChat:     req.SpectatorChat,
