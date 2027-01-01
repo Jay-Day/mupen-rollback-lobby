@@ -37,6 +37,8 @@ travel outside any room, so the server relays them only between the two PCs
 of a grant:
 
 - a challenge or invite: from `CHALLENGE_SEND` until it ends, plus 5 seconds.
+  An invite from someone who's playing gets none, and a player added to a match
+  loses theirs: the game has their connection.
   `CHALLENGE_SENT` and `CHALLENGE_INCOMING` carry `pingPeerUserId`, the id to
   probe.
 - `PING_CHECK_REQUEST` for a room the requester could join (its password
@@ -433,7 +435,7 @@ second however many players cause changes.
 | `roomJoin` | Joining a room (every attempt, wrong passwords too), a ping check for a room with a password, starting a Quick Match search | 15 per minute |
 | `matchStart` | Start, and adding a player to a running game | 10 per minute |
 | `spectate` | Opening a live replay (each sends the viewer megabytes) | 10 per minute |
-| `roomUpdate` | Delay, prediction, live replay, late join and save data settings, seat swaps (seen only by the room) | 40 per 10 seconds |
+| `roomUpdate` | Delay, prediction, live replay, late join and save data settings, seat swaps (seen only by the room, unless one changes whether the room list offers its running match to late joiners) | 40 per 10 seconds |
 | `lobbyUpdate` | Going away and coming back, removing a player from a room, renaming a room, asking for the chat history | 30 per minute |
 | `pingReport` | `PING_REPORT`s that would be filed in the [learned ping table](#learned-ping-table) (dropped ones don't count) | 30 per minute |
 

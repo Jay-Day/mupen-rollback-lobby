@@ -22,12 +22,13 @@ type Match struct {
 	StartedAt time.Time
 	State     MatchState
 
-	// Seats is the controller port count every client emulates (0: sized by
-	// the highest occupied seat, so nobody can join mid-match).
+	// Seats is how many of the match's ports late joiners may take, from the
+	// first, while the room has late join on (0: nobody can join this match,
+	// on or off). It's fixed when the match starts.
 	Seats int
-	// Ports is the controller port count every client emulates either way:
-	// Seats, or the highest seat occupied when the match began. A port swap
-	// stays within it.
+	// Ports is the controller port count every client emulates: Seats, the
+	// spare ports a match gets when every client can unplug them, or the
+	// highest seat occupied when it began. A port swap stays within it.
 	Ports int
 	// Epoch counts the rollback sessions this match has run; each late join
 	// and port swap moves every client to a new one.

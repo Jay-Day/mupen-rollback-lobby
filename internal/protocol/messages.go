@@ -494,9 +494,10 @@ type RoomUpdateLiveReplayRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
-// RoomUpdateLateJoinRequest changes whether the next match can take players
-// mid-game (MATCH_ADMIT). Host-only and waiting-room-only; the server
-// rebroadcasts the choice in ROOM_STATE as LateJoinEnabled.
+// RoomUpdateLateJoinRequest changes whether the room's matches can take players
+// mid-game (MATCH_ADMIT). Host-only. It works in the waiting room, and during a
+// match whose ROOM_STATE has LateJoinSwitchable true; the server rebroadcasts
+// the choice in ROOM_STATE as LateJoinEnabled.
 type RoomUpdateLateJoinRequest struct {
 	Enabled bool `json:"enabled"`
 }
@@ -1067,10 +1068,15 @@ type RoomStatePayload struct {
 	CanStartAlone bool `json:"canStartAlone,omitempty"`
 	Private       bool `json:"private,omitempty"`
 	// LateJoinEnabled is the host's choice (ROOM_UPDATE_LATE_JOIN, off in a
-	// new room): only then is the next match sized for late joiners. Sent for
-	// every room that has the option (not quick match rooms), so clients can
-	// tell which rooms offer it.
+	// new room): only then do its matches take late joiners. Sent for every
+	// room that has the option (not quick match rooms), so clients can tell
+	// which rooms offer it.
 	LateJoinEnabled *bool `json:"lateJoinEnabled,omitempty"`
+	// LateJoinSwitchable says, while a match runs, whether the host can turn
+	// late join on or off for it: false when it has no ports to offer, because
+	// a client in it is too old. Older servers don't send it; there the choice
+	// can't change mid-match.
+	LateJoinSwitchable *bool `json:"lateJoinSwitchable,omitempty"`
 	// SaveData is the host's choice of starting save (ROOM_UPDATE_SAVE_DATA,
 	// off in a new room). Sent for every room that has the option (not quick
 	// match rooms), so clients can tell which rooms offer it.
@@ -1219,10 +1225,12 @@ type MatchBeginPayload struct {
 	// so in BROADCAST_BEGIN and then uploads one only when asked with
 	// BROADCAST_KEYFRAME_REQUEST, instead of every KeyframeIntervalSec.
 	KeyframeOnDemand bool `json:"keyframeOnDemand,omitempty"`
-	// Seats is the number of controller ports every client emulates. It is
-	// the room's capacity when every seated player supports late join, so an
-	// empty seat is an idle controller someone can take over mid-match. Zero
-	// keeps the older sizing (the highest occupied seat).
+	// Seats is the number of controller ports every client emulates.
+	// With UnplugsPorts it's all four in a room that can be resized, otherwise
+	// the room's size, so the host can move players to a spare port. Without,
+	// it's the room's size when the match takes late joiners, and otherwise
+	// zero: clients emulate up to the highest occupied seat. ROOM_STATE's
+	// lateJoin says whether anyone can join.
 	Seats int `json:"seats,omitempty"`
 	// UnplugsPorts: every player's client can play with nothing plugged into
 	// the ports without a player. Seats may then be more than the room has, and

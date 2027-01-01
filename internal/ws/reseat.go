@@ -3,7 +3,6 @@ package ws
 import (
 	"encoding/json"
 	"log/slog"
-	"time"
 
 	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/ratelimit"
@@ -112,9 +111,7 @@ func (h *Hub) handleMatchReseat(c *Client, env protocol.Envelope) {
 		return
 	}
 
-	if old := match.CurrentAdmission(); old != nil && time.Since(old.StartedAt) > admitStaleAfter {
-		h.abortAdmission(room, match, old.ID, "timeout", 0)
-	}
+	h.endStaleAdmission(room, match)
 	admit, epoch, ok := match.BeginReseat(admitIDs.Add(1), req.SlotA, req.SlotB)
 	if !ok {
 		c.sendMatchReseatFail(req.MatchID, protocol.ReasonAdmitBusy)

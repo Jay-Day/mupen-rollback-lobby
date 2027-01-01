@@ -2,6 +2,7 @@ package ws
 
 import (
 	"testing"
+	"time"
 
 	"github.com/jay-day/rmgk-lobby/internal/protocol"
 	"github.com/jay-day/rmgk-lobby/internal/state"
@@ -345,7 +346,7 @@ func TestDropperCanBeMovedWithLateJoinOff(t *testing.T) {
 	f.inGameUser("p2")
 	f.inGameUser("p3")
 	match := f.startMatch(4, "host", "p2", "p3")
-	match.Seats = 0 // late join off
+	match.Seats = 0 // a match nobody can join
 	f.drain("host")
 
 	f.send("p3", protocol.TypeMatchFinished, struct{}{})
@@ -386,5 +387,247 @@ func TestJoiningEndsPingChecks(t *testing.T) {
 	}
 	if left := f.h.pingChecks.endWith(waiting); len(left) != 0 {
 		t.Errorf("%d ping checks still ran over a player's connection", len(left))
+	}
+}
+
+// With late join off nobody new gets in, but the host can still move the
+// players anywhere in the room.
+func TestMovePlayersToFreeSeatsWithLateJoinOff(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.inGameUser("host")
+	guest := f.inGameUser("guest")
+	f.inGameUser("late")
+	room := f.createRoom("host", 3)
+	f.room = room
+	f.send("guest", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	f.drain("guest")
+	f.send("host", protocol.TypeRoomStart, struct{}{})
+	got := f.drain("guest")
+	begin := payloadOf[protocol.MatchBeginPayload](t, got, protocol.TypeMatchBegin)
+	if begin.Seats != 4 || !begin.UnplugsPorts {
+		t.Fatalf("begin %+v, want 4 ports", begin)
+	}
+	st := roomStatePayload(room)
+	if st.LateJoin || !st.Reseat || st.MatchPorts != 4 || matchHasPortsFor(room, 1) {
+		t.Fatalf("room state %+v", st)
+	}
+	f.send("late", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	if f.users["late"].CurrentRoom != nil {
+		t.Fatal("someone joined with late join off")
+	}
+
+	match := guest.CurrentMatch
+	move := func(a, b int) {
+		t.Helper()
+		f.send("host", protocol.TypeMatchReseat, protocol.MatchReseatRequest{MatchID: match.ID, SlotA: a, SlotB: b})
+		admit := match.CurrentAdmission()
+		if admit == nil {
+			t.Fatalf("P%d to P%d: %s", a, b, f.reseatFail("host"))
+		}
+		f.send("host", protocol.TypeMatchAdmitSignal, protocol.MatchAdmitSignalPayload{
+			MatchID: match.ID, AdmitID: admit.ID, Step: protocol.AdmitStepGo,
+		})
+	}
+	move(2, 3)
+	f.wantSeats(map[string]int{"host": 1, "guest": 3})
+	f.resize("host", 4)
+	move(1, 4)
+	f.wantSeats(map[string]int{"host": 4, "guest": 3})
+	move(3, 4)
+	f.wantSeats(map[string]int{"host": 3, "guest": 4})
+}
+
+func TestStaleHandOffDoesntHoldUpTheHost(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.inGameUser("host")
+	f.inGameUser("guest")
+	waiting := f.inGameUser("waiting")
+	match := f.startMatch(3, "host", "guest")
+	f.join("waiting")
+	stall := func() {
+		t.Helper()
+		f.send("host", protocol.TypeMatchAdmit, protocol.MatchAdmitRequest{MatchID: match.ID, UserID: waiting.ID})
+		if match.CurrentAdmission() == nil {
+			t.Fatal("no admission")
+		}
+	}
+	stall()
+	f.resize("host", 4)
+	if f.room.MaxPlayers != 3 {
+		t.Fatal("resized during a hand-off")
+	}
+	match.CurrentAdmission().StartedAt = time.Now().Add(-admitStaleAfter - time.Second)
+	f.resize("host", 4)
+	if f.room.MaxPlayers != 4 || match.AdmissionRunning() {
+		t.Fatal("a stale hand-off blocks resizing")
+	}
+	stall()
+	match.CurrentAdmission().StartedAt = time.Now().Add(-admitStaleAfter - time.Second)
+	f.swapSeats("host", 3, 4)
+	f.wantSeats(map[string]int{"waiting": 4})
+}
+
+func TestSwapSendsTheRoomListOnlyWhenItChanges(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.inGameUser("host")
+	f.inGameUser("guest").UnplugsPorts = false // so the match has the room's 3 ports
+	f.inGameUser("waiting")
+	f.startMatch(3, "host", "guest")
+	f.join("waiting")
+	f.resize("host", 4)
+	listed := func(a, b int) bool { // sent, or due once its interval is over
+		f.drain("host")
+		f.h.roomListPending = false
+		f.swapSeats("host", a, b)
+		return f.h.roomListPending || hasType(f.drain("host"), protocol.TypeRoomList)
+	}
+	if !listed(3, 4) {
+		t.Error("freeing the match's last port isn't shown in the list")
+	}
+	if !listed(4, 3) {
+		t.Error("taking the match's last port isn't shown in the list")
+	}
+
+	g := newLateJoinFixture(t, 4)
+	g.inGameUser("host")
+	g.inGameUser("guest")
+	g.inGameUser("waiting")
+	g.startMatch(4, "host", "guest")
+	g.join("waiting")
+	f = g
+	if listed(3, 4) {
+		t.Error("a swap that changes nothing in the list sends it")
+	}
+}
+
+// The room list is built on other goroutines than the room's own, while its
+// players come, go and move (for go test -race).
+func TestRoomListWhileSeatsChange(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.inGameUser("host")
+	f.inGameUser("guest")
+	late := f.inGameUser("late")
+	f.startMatch(3, "host", "guest")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20000 {
+			matchHasPortsFor(f.room, 1)
+		}
+	}()
+	for i := 0; ; i++ {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if i%2 == 0 {
+			_ = f.room.AddPlayer(late)
+		} else {
+			f.room.SwapSlots(3, 2)
+			f.room.RemovePlayer(late.ID)
+		}
+	}
+}
+
+func (f *lateJoinFixture) setLateJoin(name string, on bool) {
+	f.t.Helper()
+	f.send(name, protocol.TypeRoomUpdateLateJoin, protocol.RoomUpdateLateJoinRequest{Enabled: on})
+}
+
+func TestTurnLateJoinOnDuringAMatch(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.inGameUser("host")
+	f.inGameUser("guest")
+	late := f.inGameUser("late")
+	room := f.createRoom("host", 2)
+	f.room = room
+	f.send("guest", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	f.send("host", protocol.TypeRoomStart, struct{}{})
+	match := f.users["host"].CurrentMatch
+	if match == nil {
+		t.Fatal("no match")
+	}
+	f.resize("host", 3)
+	f.send("late", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: room.ID})
+	if late.CurrentRoom != nil {
+		t.Fatal("joined with late join off")
+	}
+
+	f.setLateJoin("guest", true)
+	if room.LateJoinEnabled {
+		t.Fatal("a guest turned late join on")
+	}
+	f.drain("guest")
+	f.h.roomListPending = false
+	f.setLateJoin("host", true)
+	envs := f.drain("guest")
+	st := payloadOf[protocol.RoomStatePayload](t, envs, protocol.TypeRoomState)
+	if !st.LateJoin || st.LateJoinEnabled == nil || !*st.LateJoinEnabled ||
+		st.LateJoinSwitchable == nil || !*st.LateJoinSwitchable {
+		t.Fatalf("room state %+v", st)
+	}
+	if _, sent := findEnvelope(envs, protocol.TypeRoomList); !sent && !f.h.roomListPending {
+		t.Fatal("the room list doesn't hear that the match opened")
+	}
+
+	f.join("late")
+	f.send("host", protocol.TypeMatchAdmit, protocol.MatchAdmitRequest{MatchID: match.ID, UserID: late.ID})
+	admit := match.CurrentAdmission()
+	if admit == nil {
+		t.Fatalf("not added: %+v", f.drain("host"))
+	}
+	f.drain("host")
+	f.setLateJoin("host", false)
+	if !room.LateJoinEnabled {
+		t.Fatal("turned off while someone is being added")
+	}
+	if st := payloadOf[protocol.RoomStatePayload](t, f.drain("host"), protocol.TypeRoomState); !*st.LateJoinEnabled {
+		t.Fatal("the host isn't told late join is still on")
+	}
+	f.send("host", protocol.TypeMatchAdmitSignal, protocol.MatchAdmitSignalPayload{
+		MatchID: match.ID, AdmitID: admit.ID, Step: protocol.AdmitStepGo,
+	})
+	if late.CurrentMatch != match {
+		t.Fatal("not in the match")
+	}
+}
+
+func TestTurnLateJoinOffDuringAMatch(t *testing.T) {
+	f := newLateJoinFixture(t, 4)
+	f.inGameUser("host")
+	f.inGameUser("guest")
+	waiting := f.inGameUser("waiting")
+	other := f.inGameUser("other")
+	match := f.startMatch(4, "host", "guest")
+	f.join("waiting")
+	f.setLateJoin("host", false)
+
+	if waiting.CurrentRoom != f.room {
+		t.Fatal("whoever waits lost their seat")
+	}
+	f.send("host", protocol.TypeMatchAdmit, protocol.MatchAdmitRequest{MatchID: match.ID, UserID: waiting.ID})
+	if match.AdmissionRunning() {
+		t.Fatal("added someone with late join off")
+	}
+	f.send("other", protocol.TypeRoomJoin, protocol.RoomJoinRequest{RoomID: f.room.ID})
+	if other.CurrentRoom != nil {
+		t.Fatal("joined with late join off")
+	}
+	f.setLateJoin("host", true)
+	f.send("host", protocol.TypeMatchAdmit, protocol.MatchAdmitRequest{MatchID: match.ID, UserID: waiting.ID})
+	admit := match.CurrentAdmission()
+	if admit == nil {
+		t.Fatal("can't add anyone after turning it back on")
+	}
+	admit.StartedAt = time.Now().Add(-admitStaleAfter - time.Second)
+	f.setLateJoin("host", false)
+	if f.room.LateJoinEnabled {
+		t.Fatal("a stale hand-off holds up the switch")
+	}
+	f.endMatch()
+	if st := roomStatePayload(f.room); st.LateJoinSwitchable != nil || st.CanStartAlone {
+		t.Fatalf("room state after the match %+v", st)
 	}
 }
