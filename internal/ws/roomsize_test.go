@@ -88,15 +88,16 @@ func TestRoomSizeKeepsEveryoneSeated(t *testing.T) {
 	}
 }
 
-func TestRoomSizeOnlyWhileWaitingAndNotForQuickMatch(t *testing.T) {
+func TestRoomSizeNotBetweenStatesNorForQuickMatch(t *testing.T) {
 	f := newLateJoinFixture(t, 4)
 	f.capableUser("host")
 	room := f.createRoom("host", 2)
 
+	// In game without a match: it's about to go back to waiting.
 	room.State = state.RoomStateInGame
 	f.resize("host", 4)
 	if room.MaxPlayers != 2 {
-		t.Fatalf("resized during a match: %d", room.MaxPlayers)
+		t.Fatalf("resized between states: %d", room.MaxPlayers)
 	}
 
 	room.State = state.RoomStateWaiting

@@ -203,17 +203,24 @@ func (m *pingCheckManager) release(challengeID uint64) {
 // endFor ends every grant of pc's at once (its connection is gone), and
 // returns the PING_CHECK_ENDs for the other PCs.
 func (m *pingCheckManager) endFor(pc *state.User) []pingCheckEnd {
+	var out []pingCheckEnd
+	for _, end := range m.endWith(pc) {
+		if end.to != pc {
+			out = append(out, end)
+		}
+	}
+	return out
+}
+
+// endWith ends at once every grant pc is in, and returns the PING_CHECK_ENDs
+// for both PCs of each.
+func (m *pingCheckManager) endWith(pc *state.User) []pingCheckEnd {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []pingCheckEnd
 	for _, g := range m.grants {
-		if g.side(pc) < 0 {
-			continue
-		}
-		for _, end := range m.remove(g) {
-			if end.to != pc {
-				out = append(out, end)
-			}
+		if g.side(pc) >= 0 {
+			out = append(out, m.remove(g)...)
 		}
 	}
 	return out
@@ -304,7 +311,9 @@ func (c *Client) allowPingCheck(now time.Time) bool {
 // when there's no grant. Call after the challenge is pending.
 func (h *Hub) openChallengePingCheck(ch *challenge) (forSender, forRecipient uint64) {
 	from, to := ch.from.user, ch.to.Primary()
-	if from == to || !pingCheckable(from) || !pingCheckable(to) {
+	// A player inviting from their match isn't measured: nothing else goes over
+	// their connection while they play. The cards show the estimate.
+	if from == to || from.CurrentMatch != nil || !pingCheckable(from) || !pingCheckable(to) {
 		return 0, 0
 	}
 	if !h.pingChecks.open(pingSide{pc: from, alias: from.ID}, pingSide{pc: to, alias: ch.to.ID}, ch.id, 0) {

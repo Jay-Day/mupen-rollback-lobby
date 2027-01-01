@@ -87,9 +87,27 @@ func roomAcceptsLateJoin(room *state.Room) bool {
 	return m != nil && m.Seats > 0
 }
 
-// matchSeatsFor sizes a new match: every port the room can seat when the host
-// turned late join on and all of its players can take part in one, otherwise
-// 0 (the older sizing).
+// matchHasPortsFor reports whether n more players could be added to the room's
+// running match from the seats free now. A room grown since the match started
+// can have seats past the match's ports, and those are for the next match.
+func matchHasPortsFor(room *state.Room, n int) bool {
+	if !roomAcceptsLateJoin(room) {
+		return false
+	}
+	free := min(roomMatch(room).Seats, room.MaxPlayers)
+	ports := free
+	for _, seat := range room.Players {
+		if seat.User != nil && seat.Slot <= ports {
+			free--
+		}
+	}
+	return free >= n
+}
+
+// matchSeatsFor sizes a new match when the host turned late join on and all of
+// its players can take part in one: every port the room can seat, or all a game
+// has when the host may add seats while it runs (the spare ones are unplugged,
+// so the game doesn't see them). Otherwise 0 (the older sizing).
 func matchSeatsFor(room *state.Room) int {
 	if room.QuickMatch || room.MaxPlayers < 2 || !room.LateJoinEnabled {
 		return 0
@@ -99,7 +117,21 @@ func matchSeatsFor(room *state.Room) int {
 			return 0
 		}
 	}
+	if roomResizable(room) && roomUnplugsPorts(room) {
+		return maxRoomPlayers
+	}
 	return room.MaxPlayers
+}
+
+// roomUnplugsPorts reports whether everyone seated can play a match with
+// nothing plugged into the ports without a player.
+func roomUnplugsPorts(room *state.Room) bool {
+	for _, seat := range room.Players {
+		if seat.User == nil || !seat.User.UnplugsPorts {
+			return false
+		}
+	}
+	return true
 }
 
 // roomCanStartAlone reports whether the host may start with nobody else seated.
@@ -376,6 +408,8 @@ func (h *Hub) commitAdmission(room *state.Room, match *state.Match, admit *state
 
 	slog.Info("late join committed", "match", match.ID, "admit", admit.ID, "joiner", joiner.Username,
 		"slot", admit.Slot, "seats", len(group))
+	// Their connection is the game's now: nobody measures it any more.
+	sendPingCheckEnds(h.pingChecks.endWith(joiner))
 	// Joining is input from the joiner's PC (idle.go).
 	h.noteMatchInput(room, match, joiner)
 	// It doesn't put off matchMax, whose warning the joiner now plays under.

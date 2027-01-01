@@ -184,11 +184,13 @@ func TestChallengeMissedComesAfterTheEarlierRefusals(t *testing.T) {
 	old := f.user("old", true)
 	old.ChallengeLog = true
 	f.user("pal", true)
-	f.startMatch(2, "old", "pal")
+	match := f.startMatch(2, "old", "pal")
 	f.refusedWith("mira", "old", protocol.ReasonNeedsUpdate)
 	f.heardNoMissed("old")
 
-	// A sender in a match is refused before anything reaches the target.
+	// A sender in a match that takes nobody is refused before anything reaches
+	// the target.
+	match.Seats = 0
 	f.refusedWith("pal", "kart", protocol.ChallengeUnavailable)
 	f.heardNoMissed("kart")
 }

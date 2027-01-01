@@ -86,8 +86,10 @@ func (h *Hub) handleMatchReseat(c *Client, env protocol.Envelope) {
 		c.sendMatchReseatFail(req.MatchID, protocol.ReasonReseatUnsupported)
 		return
 	}
-	// The clients emulate a fixed number of ports; a swap stays within them.
-	if req.SlotA < 1 || req.SlotA > match.Ports || req.SlotB < 1 || req.SlotB > match.Ports ||
+	// The clients emulate a fixed number of ports, which can be more than the
+	// room has seats; a swap stays within both.
+	ports := min(match.Ports, room.MaxPlayers)
+	if req.SlotA < 1 || req.SlotA > ports || req.SlotB < 1 || req.SlotB > ports ||
 		req.SlotA == req.SlotB {
 		c.sendMatchReseatFail(req.MatchID, protocol.ReasonInvalidSlots)
 		return
@@ -99,7 +101,8 @@ func (h *Hub) handleMatchReseat(c *Client, env protocol.Envelope) {
 			moves = true
 		}
 	}
-	// Moving only members outside the match changes nothing in the game.
+	// Moving only members outside the match changes nothing in the game, so
+	// that's a ROOM_SWAP_SLOTS.
 	if !moves {
 		c.sendMatchReseatFail(req.MatchID, protocol.ReasonInvalidSlots)
 		return

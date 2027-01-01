@@ -417,8 +417,10 @@ func (r *Room) SwapSlots(slotA, slotB int) bool {
 }
 
 // SetMaxPlayers changes the number of seats and reports whether it changed.
-// It refuses fewer seats than players seated; anyone in a seat that goes away
-// moves to the lowest free one. The caller checks host, state and range.
+// It refuses fewer seats than players seated, and taking away the seat of
+// someone in the running match, whose port the game is using. Anyone else in a
+// seat that goes away moves to the lowest free one. The caller checks host,
+// state and range.
 func (r *Room) SetMaxPlayers(max int) (changed bool, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -432,6 +434,8 @@ func (r *Room) SetMaxPlayers(max int) (changed bool, ok bool) {
 	for _, seat := range r.Players {
 		if seat.Slot <= max {
 			used[seat.Slot] = true
+		} else if seat.User != nil && seat.User.CurrentMatch != nil {
+			return false, false
 		}
 	}
 	for _, seat := range r.Players {
